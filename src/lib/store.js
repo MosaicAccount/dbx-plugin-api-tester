@@ -2,20 +2,60 @@ import { writable, get } from "svelte/store";
 import * as host from "./host.js";
 import { translator } from "./i18n.js";
 import {
+  activeEnvironment,
+  activeVariables,
+  applySnapshot,
+  blankFormRow,
+  blankKV,
+  blankVariable,
   BRIDGE_BODY_LIMIT,
+  buildBodyParams,
+  buildHeaders,
+  buildRequestUrl,
+  byteLength,
+  clampNumber,
+  collectFolders,
+  defaultGrpc,
+  defaultHttp,
+  defaultSettings,
+  defaultVariables,
+  describeErrorKind,
   DOWNLOAD_CHUNK_DEFAULT,
   DOWNLOAD_FALLBACK_NAME,
   DOWNLOAD_READ_TIMEOUT_MS,
   DRAFT_LIMIT,
+  enabledEntries,
+  envFileText,
+  errorMessage,
+  fileNameFromUrl,
+  folderAncestors,
+  folderParent,
+  formatBytes,
+  formFileEntries,
   GRPC_TIMEOUT_DEFAULT,
+  guessContentType,
   HISTORY_LIMIT,
   HTTP_TIMEOUT_DEFAULT,
+  httpContentType,
+  jsonIssue,
   MULTIPART_FILE_COUNT_LIMIT,
   MULTIPART_TOTAL_LIMIT,
   MULTIPART_UPLOAD_CHUNK,
+  multipartTotalBytes,
+  normalizeBodyType,
+  normalizeFolder,
+  normalizeSettings,
+  normalizeVariables,
+  parsePostmanEnvironment,
+  planFormFiles,
+  postmanEnvironmentJson,
   PROTO_FILE_COUNT_LIMIT,
   PROTO_FILE_LIMIT,
   PROTO_TOTAL_LIMIT,
+  requestMethod,
+  resolveGrpcTemplates,
+  resolveHttpTemplates,
+  safeFileName,
   SAVE_LIMIT,
   STREAM_DURATION_DEFAULT,
   STREAM_DURATION_MAX,
@@ -26,40 +66,15 @@ import {
   STREAM_WAIT_DEFAULT,
   STREAM_WAIT_MAX,
   STREAM_WAIT_MIN,
-  TIMEOUT_MAX,
-  applySnapshot,
-  blankFormRow,
-  blankKV,
-  buildBodyParams,
-  buildHeaders,
-  buildRequestUrl,
-  byteLength,
-  clampNumber,
-  collectFolders,
-  defaultGrpc,
-  defaultHttp,
-  defaultSettings,
-  describeErrorKind,
-  enabledEntries,
-  errorMessage,
-  fileNameFromUrl,
-  folderAncestors,
-  folderParent,
-  formatBytes,
-  formFileEntries,
-  guessContentType,
-  httpContentType,
-  multipartTotalBytes,
-  planFormFiles,
-  normalizeFolder,
-  normalizeSettings,
-  requestMethod,
   summarize,
+  TIMEOUT_MAX,
   toSnapshot,
   truncate,
   uid,
-  jsonIssue,
-  normalizeBodyType,
+  VARIABLE_COUNT_LIMIT,
+  VARIABLE_VALUE_LIMIT,
+  variableNameIssue,
+  variableRowsIssue,
 } from "./model.js";
 import { responseText } from "./format.js";
 
@@ -88,6 +103,13 @@ function createInitialState() {
     grpc: defaultGrpc(),
     /** 新建请求使用的默认超时；单个请求可在「选项」里覆盖。 */
     settings: defaultSettings(),
+    /**
+     * 全局变量与多个环境。
+     *
+     * 单独持久化在 `variables` 键里，不写进每个请求快照：切换环境不该改动草稿，
+     * 也不该把 secret 值复制进历史记录。
+     */
+    variables: defaultVariables(),
     savedIndex: [],
     folderIndex: [],
     historyIndex: [],
@@ -377,6 +399,247 @@ export function listFolders() {
 }
 
 // ---------------------------------------------------------------------------
+// 变量与环境
+// ---------------------------------------------------------------------------
+//
+// 变量的唯一来源是 state.variables，持久化在独立的 `variables` 键里：
+// - 切环境不改草稿，草稿 / 历史 / 快照里始终是 `{{name}}` 原文；
+// - secret 值只在这里和展开后的请求参数里出现，不进历史、不进导出（默认）。
+
+async function persistVariables(variables) {
+  await storage.set("variables", variables);
+}
+
+/**
+ * 变量写入的唯一入口：先归一化再落盘，避免界面上的临时结构漏进存储。
+ *
+ * keepBlank 必须打开：编辑期刚新增的空白行也是合法状态，归一化若把它们丢掉，
+ * 「新增变量」按钮就会看起来没反应。
+ */
+function patchVariables(next) {
+  const variables = normalizeVariables(next, { keepBlank: true });
+  update((s) => ({ ...s, variables }));
+  void persistVariables(variables);
+  return variables;
+}
+
+/** 取某个作用域的变量行；scope 为 "global" 或环境 id。 */
+function scopeRows(variables, scope) {
+  if (scope === "global") return variables.globals;
+  return variables.environments.find((env) => env.id === scope)?.variables || [];
+}
+
+/** 生成新的变量集：只改指定作用域的行，其他环境原样保留。 */
+function withScopeRows(variables, scope, fn) {
+  if (scope === "global") return { ...variables, globals: fn(variables.globals) };
+  return {
+    ...variables,
+    environments: variables.environments.map((env) =>
+      env.id === scope ? { ...env, variables: fn(env.variables) } : env,
+    ),
+  };
+}
+
+export function setActiveEnvironment(id) {
+  const variables = current().variables;
+  const next = String(id || "");
+  if (next && !variables.environments.some((env) => env.id === next)) return false;
+  if (variables.activeEnvironmentId === next) return true;
+  patchVariables({ ...variables, activeEnvironmentId: next });
+  return true;
+}
+
+/** 新增环境；返回新环境的 id，方便调用方紧接着选中它。 */
+export function addEnvironment(name) {
+  const variables = current().variables;
+  const label = String(name || "").trim() || t("newEnvironmentName", { index: variables.environments.length + 1 });
+  const id = uid();
+  patchVariables({ ...variables, environments: [...variables.environments, { id, name: label, variables: [] }] });
+  return id;
+}
+
+export function renameEnvironment(id, name) {
+  const variables = current().variables;
+  const label = String(name || "").trim();
+  if (!label) return false;
+  if (!variables.environments.some((env) => env.id === id)) return false;
+  patchVariables({
+    ...variables,
+    environments: variables.environments.map((env) => (env.id === id ? { ...env, name: label } : env)),
+  });
+  return true;
+}
+
+/** 复制环境：变量行一起复制，secret 标记保留，避免复制后掩码状态变样。 */
+export function duplicateEnvironment(id) {
+  const variables = current().variables;
+  const source = variables.environments.find((env) => env.id === id);
+  if (!source) return "";
+  const copy = {
+    id: uid(),
+    name: uniqueEnvironmentName(`${source.name} ${t("copySuffix")}`, variables.environments),
+    variables: source.variables.map((row) => ({ ...row })),
+  };
+  patchVariables({ ...variables, environments: [...variables.environments, copy] });
+  return copy.id;
+}
+
+export function deleteEnvironment(id) {
+  const variables = current().variables;
+  if (!variables.environments.some((env) => env.id === id)) return false;
+  patchVariables({
+    ...variables,
+    environments: variables.environments.filter((env) => env.id !== id),
+    activeEnvironmentId: variables.activeEnvironmentId === id ? "" : variables.activeEnvironmentId,
+  });
+  return true;
+}
+
+/** 追加一行空变量；条数到顶时拒绝并说明，而不是悄悄不生效。 */
+export function addVariable(scope) {
+  const variables = current().variables;
+  const rows = scopeRows(variables, scope);
+  if (rows.filter((row) => String(row.name || "").trim()).length >= VARIABLE_COUNT_LIMIT) {
+    showToast(t("variableCountLimit", { limit: VARIABLE_COUNT_LIMIT }), "error");
+    return false;
+  }
+  patchVariables(withScopeRows(variables, scope, (list) => [...list, blankVariable()]));
+  return true;
+}
+
+/**
+ * 改一行变量。值超过单值上限时拒绝整次修改：
+ * 宿主存储是整库共享的，一条超长变量会把别的请求挤出配额。
+ */
+export function patchVariable(scope, index, patch) {
+  const variables = current().variables;
+  const row = scopeRows(variables, scope)[index];
+  if (!row || !patch || typeof patch !== "object") return false;
+  if (typeof patch.value === "string" && byteLength(patch.value) > VARIABLE_VALUE_LIMIT) {
+    showToast(
+      t("variableValueLimit", {
+        name: String(row.name || "").trim() || t("variable"),
+        size: formatBytes(VARIABLE_VALUE_LIMIT),
+      }),
+      "error",
+    );
+    return false;
+  }
+  patchVariables(
+    withScopeRows(variables, scope, (list) =>
+      list.map((item, itemIndex) => (itemIndex === index ? { ...item, ...patch } : item)),
+    ),
+  );
+  return true;
+}
+
+export function removeVariable(scope, index) {
+  const variables = current().variables;
+  if (index < 0 || index >= scopeRows(variables, scope).length) return false;
+  patchVariables(withScopeRows(variables, scope, (list) => list.filter((_, itemIndex) => itemIndex !== index)));
+  return true;
+}
+
+/** 同名环境追加序号，避免导入两份 Postman 环境后分不清哪份是哪份。 */
+function uniqueEnvironmentName(base, environments) {
+  const wanted = String(base || "").trim() || "Environment";
+  const taken = new Set(environments.map((env) => env.name));
+  if (!taken.has(wanted)) return wanted;
+  for (let index = 2; ; index += 1) {
+    const candidate = `${wanted} (${index})`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/**
+ * 导入 Postman Environment JSON（已解析成对象）。
+ *
+ * 新环境从不覆盖已有环境：同名时加序号，导入动作可以放心重复执行。
+ * 返回新环境 id；导入失败返回空串（提示已弹）。
+ */
+export function importVariablesEnvironment(value) {
+  const parsed = parsePostmanEnvironment(value);
+  if (!parsed) {
+    showToast(t("environmentImportInvalid"), "error");
+    return "";
+  }
+  const issue = variableRowsIssue(parsed.variables);
+  if (issue) {
+    showToast(
+      issue.reason === "count"
+        ? t("variableCountLimit", { limit: VARIABLE_COUNT_LIMIT })
+        : t("variableValueLimit", { name: issue.name || t("variable"), size: formatBytes(VARIABLE_VALUE_LIMIT) }),
+      "error",
+    );
+    return "";
+  }
+  const variables = current().variables;
+  const id = uid();
+  const name = uniqueEnvironmentName(parsed.name || t("importedEnvironment"), variables.environments);
+  patchVariables({
+    ...variables,
+    environments: [...variables.environments, { id, name, variables: parsed.variables }],
+    activeEnvironmentId: id,
+  });
+  showToast(t("environmentImported", { name, count: parsed.variables.length }), "ok");
+  return id;
+}
+
+/**
+ * 导出某个作用域（"global" 或环境 id）的变量。
+ *
+ * format 为 `postman` 或 `dotenv`；secret 默认跳过，只有显式勾选才写出明文。
+ */
+export async function exportVariablesEnvironment(scope, format = "postman", options = {}) {
+  const variables = current().variables;
+  const env = scope === "global" ? null : variables.environments.find((item) => item.id === scope);
+  const rows = env ? env.variables : variables.globals;
+  const name = env ? env.name : t("globals");
+  if (!rows.some((row) => String(row.name || "").trim())) {
+    showToast(t("environmentEmpty"), "warn");
+    return false;
+  }
+  const text =
+    format === "dotenv"
+      ? envFileText(name, rows, options)
+      : `${JSON.stringify(postmanEnvironmentJson(name, rows, options), null, 2)}\n`;
+  const extension = format === "dotenv" ? "env" : "postman_environment.json";
+  const fileName = `${safeFileName(name, "environment")}.${extension}`;
+  const delivery = await saveOrCopyText(
+    fileName,
+    text,
+    format === "dotenv" ? "text/plain; charset=utf-8" : "application/json",
+  );
+  if (delivery === "saved") showToast(t("fileSaved", { name: fileName }), "ok");
+  else if (delivery === "copied") showToast(t("copiedToClipboard"), "ok");
+  else if (delivery === "failed") showToast(t("fileSaveFailed", { name: fileName }), "error");
+  return delivery === "saved" || delivery === "copied";
+}
+
+/**
+ * 把一段文本落盘；宿主不支持保存时退回剪贴板。
+ *
+ * 只负责"投递"并返回结果，文案由调用方决定：一次导出成功之后往往还要补一句
+ * "导出了多少条"，如果这里先弹一次、调用方再弹一次，前一条会被覆盖掉。
+ *
+ * @returns {Promise<"saved" | "copied" | "canceled" | "failed">}
+ */
+async function saveOrCopyText(fileName, text, contentType) {
+  if (!host.available) return "failed";
+  const result = await host.saveTextFile(fileName, text, { contentType });
+  if (result === "saved" || result === "canceled") return result;
+  // 宿主没有保存能力（或保存失败）时，先在浏览器里直接下载成文件：
+  // 导出本来就是"给我一个文件"，剪贴板只是最后一层兜底。
+  if (host.downloadTextFile(fileName, text, contentType)) return "saved";
+  try {
+    await host.copy(text);
+    return "copied";
+  } catch {
+    return "failed";
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 初始化
 // ---------------------------------------------------------------------------
 
@@ -394,11 +657,12 @@ export async function initialize() {
     onWriteFailed: () => showToast(t("storageUnavailable"), "warn"),
   });
 
-  const [savedIndex, folderIndex, historyIndex, storedSettings, draft] = await Promise.all([
+  const [savedIndex, folderIndex, historyIndex, storedSettings, storedVariables, draft] = await Promise.all([
     readIndex("saved.index"),
     readFolders("folder.index"),
     readIndex("history.index"),
     storage.get("settings"),
+    storage.get("variables"),
     storage.get("draft"),
   ]);
 
@@ -410,6 +674,8 @@ export async function initialize() {
     folderIndex,
     historyIndex,
     settings,
+    // 旧版本没有这个键：归一化后是空集合，界面显示"没有变量"而不是报错。
+    variables: normalizeVariables(storedVariables),
     // 没有草稿时，空表单的超时也应该跟着用户设置的默认值走。
     ...(draft && typeof draft === "object"
       ? {}
@@ -1418,19 +1684,27 @@ export async function cancelCurrentRequest() {
  * 两边各写一遍迟早会漂移出"能发不能下"这种怪现象。返回 null 表示校验没通过（提示已弹）。
  */
 function buildHttpSendParams(s, { allowInvalidJson = false } = {}) {
-  if (!s.http.url.trim()) {
+  // 变量只在这里展开：状态、草稿、历史里始终是模板原文，sidecar 只收最终值。
+  const resolved = resolveHttpTemplates(s.http, activeVariables(s.variables));
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return null;
+  }
+  const http = resolved.http;
+
+  if (!http.url.trim()) {
     showToast(t("needUrl"), "warn");
     return null;
   }
-  const url = buildRequestUrl(s.http.url, s.http.params);
+  const url = buildRequestUrl(http.url, http.params);
   if (!url) {
     showToast(t("invalidUrl"), "error");
     return null;
   }
 
   // 文件内容暂存在 sidecar 里：恢复自快照的文件只有元数据，必须重新选择后才能发。
-  if (s.http.bodyType === "multipart") {
-    const entries = formFileEntries(s.http.formRows);
+  if (http.bodyType === "multipart") {
+    const entries = formFileEntries(http.formRows);
     if (entries.some((entry) => entry.file.status === "staging")) {
       showToast(t("formFileStaging"), "warn");
       return null;
@@ -1444,7 +1718,7 @@ function buildHttpSendParams(s, { allowInvalidJson = false } = {}) {
       showToast(t("formTooManyFiles", { limit: MULTIPART_FILE_COUNT_LIMIT }), "error");
       return null;
     }
-    const totalBytes = multipartTotalBytes(s.http.formRows);
+    const totalBytes = multipartTotalBytes(http.formRows);
     if (totalBytes > MULTIPART_TOTAL_LIMIT) {
       showToast(
         t("formFilesTotalTooLarge", {
@@ -1458,18 +1732,19 @@ function buildHttpSendParams(s, { allowInvalidJson = false } = {}) {
   }
 
   // JSON 正文语法有问题时先拦住：发出去只会换一个 400，不如在这里定位到行列。
-  if (!allowInvalidJson && normalizeBodyType(s.http.bodyType) === "json") {
-    const issue = jsonIssue(s.http.bodyText);
+  if (!allowInvalidJson && normalizeBodyType(http.bodyType) === "json") {
+    const issue = jsonIssue(http.bodyText);
     if (issue) {
       update((cur) => ({ ...cur, bodyIssue: issue }));
-      showToast(t("invalidJson"), "error");
+      // 变量替换把正文改坏了，和用户自己写错 JSON 是两回事，提示要能区分。
+      showToast(http.bodyText !== s.http.bodyText ? t("invalidJsonAfterVariables") : t("invalidJson"), "error");
       return null;
     }
   }
 
-  const headers = buildHeaders(s.http.headers, httpContentType(s.http));
-  const timeoutMs = clampNumber(s.http.timeoutMs, HTTP_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX);
-  const bodyParams = buildBodyParams(s.http);
+  const headers = buildHeaders(http.headers, httpContentType(http));
+  const timeoutMs = clampNumber(http.timeoutMs, HTTP_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX);
+  const bodyParams = buildBodyParams(http);
   if (byteLength(bodyParams.bodyText) > BRIDGE_BODY_LIMIT) {
     showToast(t("bodyTooLarge"), "error");
     return null;
@@ -1482,15 +1757,22 @@ function buildHttpSendParams(s, { allowInvalidJson = false } = {}) {
 
   const payload = toSnapshot(s);
   const params = {
-    method: s.http.method,
+    method: http.method,
     url,
     headers,
     ...bodyParams,
     timeoutMs,
-    followRedirects: s.http.followRedirects !== false,
-    skipTlsVerify: Boolean(s.http.skipTlsVerify),
+    followRedirects: http.followRedirects !== false,
+    skipTlsVerify: Boolean(http.skipTlsVerify),
   };
   return { params, payload };
+}
+
+/** 缺失变量统一提示：点名到具体变量，并说明请求没有发出去。 */
+function showMissingVariables(missing) {
+  const names = missing.slice(0, 8).join(t("listSeparator"));
+  const suffix = missing.length > 8 ? t("variablesMissingMore", { count: missing.length - 8 }) : "";
+  showToast(t("variablesMissing", { names: `${names}${suffix}` }), "warn");
 }
 
 /**
@@ -1764,19 +2046,30 @@ export async function cancelDownload() {
   }
 }
 
-function grpcBaseParams(s) {
-  const fileMode = s.grpc.schemaMode === "file";
+/**
+ * 组装 gRPC 连接参数。
+ *
+ * 传进来的 grpc 可能已经做过变量展开（发送路径），也可以是状态里的原文
+ * （只做结构判断）；两者字段形状一致，所以不必复制一份逻辑。
+ */
+function grpcBaseParams(s, grpc = s.grpc) {
+  const fileMode = grpc.schemaMode === "file";
   return {
-    target: s.grpc.target.trim(),
-    tls: Boolean(s.grpc.tls),
-    skipTlsVerify: Boolean(s.grpc.skipTlsVerify),
-    timeoutMs: clampNumber(s.grpc.timeoutMs, GRPC_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX),
-    metadata: enabledEntries(s.grpc.metadata),
+    target: grpc.target.trim(),
+    tls: Boolean(grpc.tls),
+    skipTlsVerify: Boolean(grpc.skipTlsVerify),
+    timeoutMs: clampNumber(grpc.timeoutMs, GRPC_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX),
+    metadata: enabledEntries(grpc.metadata),
     // 只有文件模式才传 proto 源码：反射模式传空数组，避免把上一次导入的内容
     // 悄悄带到另一个服务的调用里。
     useProtoFiles: fileMode,
     protoFiles: fileMode ? s.grpc.protoFiles.map((file) => ({ name: file.name, content: file.content })) : [],
   };
+}
+
+/** 展开 gRPC 请求里的变量；missing 非空时由调用方拦下并提示。 */
+function resolveGrpcState(s) {
+  return resolveGrpcTemplates(s.grpc, activeVariables(s.variables));
 }
 
 /** 文件模式没有 target 也能解析；反射模式必须有 target。 */
@@ -1788,7 +2081,12 @@ export async function discoverGrpc() {
   const s = current();
   if (s.sending || s.discovering || !host.available) return false;
 
-  const base = grpcBaseParams(s);
+  const resolved = resolveGrpcState(s);
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return false;
+  }
+  const base = grpcBaseParams(s, resolved.grpc);
   if (!grpcSchemaReady(s, base)) {
     showToast(base.useProtoFiles ? t("needProtoFiles") : t("needTarget"), "warn");
     return false;
@@ -1860,7 +2158,11 @@ export async function discoverGrpc() {
 export async function loadGrpcMethods(options = {}) {
   const s = current();
   if (!s.grpc.service || !host.available) return;
-  const base = grpcBaseParams(s);
+  // 目标里还有未展开的变量时静默返回：这是「打开请求后补齐方法」的路径，
+  // 不该因为一条还没填的变量弹错误；真正点调用时会给出明确提示。
+  const resolved = resolveGrpcState(s);
+  if (resolved.missing.length) return;
+  const base = grpcBaseParams(s, resolved.grpc);
   if (!grpcSchemaReady(s, base)) return;
   const identity = grpcIdentity(s);
   try {
@@ -1908,7 +2210,12 @@ async function invokeGrpcInternal() {
     s = current();
   }
 
-  const base = grpcBaseParams(s);
+  const resolved = resolveGrpcState(s);
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return false;
+  }
+  const base = grpcBaseParams(s, resolved.grpc);
   if (!base.target) {
     showToast(t("needTarget"), "warn");
     return false;
@@ -1929,7 +2236,7 @@ async function invokeGrpcInternal() {
   // 只有客户端流（双向流也带这个标记）会把多条消息全部发出去；
   // 一元与服务端流在协议上只接受一条，这里取第一条，和后端校验保持一致。
   const methodInfo = s.grpc.methods.find((item) => item.name === s.grpc.method);
-  const authored = Array.isArray(s.grpc.messages) ? s.grpc.messages : [s.grpc.message || ""];
+  const authored = Array.isArray(resolved.grpc.messages) ? resolved.grpc.messages : [""];
   const outgoing = methodInfo?.clientStreaming ? authored : authored.slice(0, 1);
 
   const messages = [];
@@ -2098,7 +2405,12 @@ export async function connectGrpc() {
     s = current();
   }
 
-  const base = grpcBaseParams(s);
+  const resolved = resolveGrpcState(s);
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return false;
+  }
+  const base = grpcBaseParams(s, resolved.grpc);
   if (!base.target) {
     showToast(t("needTarget"), "warn");
     return false;
@@ -2127,7 +2439,7 @@ export async function connectGrpc() {
   const methodInfo = s.grpc.methods.find((item) => item.name === s.grpc.method);
   let serverMessage;
   if (methodInfo?.serverStreaming && !methodInfo?.clientStreaming) {
-    const raw = String(s.grpc.messages[0] ?? "").trim();
+    const raw = String(resolved.grpc.messages[0] ?? "").trim();
     if (raw) {
       try {
         serverMessage = JSON.parse(raw);
@@ -2198,11 +2510,19 @@ export async function sendGrpcMessage(index) {
   const stream = s.stream;
   if (!host.available || stream.state !== "open" || stream.busy) return false;
 
-  const text = String(s.grpc.messages[index] ?? "").trim();
-  if (!text) {
+  // 模板原文用于界面回显（时间线里不该出现 secret 展开后的明文），
+  // 展开后的文本才交给 sidecar。
+  const authored = String(s.grpc.messages[index] ?? "").trim();
+  if (!authored) {
     showToast(t("streamEmptyMessage", { index: index + 1 }), "warn");
     return false;
   }
+  const resolved = resolveGrpcState(s);
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return false;
+  }
+  const text = String(resolved.grpc.messages[index] ?? "").trim();
   let message;
   try {
     message = JSON.parse(text);
@@ -2235,7 +2555,7 @@ export async function sendGrpcMessage(index) {
         sent: { ...st.stream.sent, [index]: outSeq },
       },
     }));
-    pushTimeline([timelineEntry("out", { index: index + 1, seq: outSeq, text })]);
+    pushTimeline([timelineEntry("out", { index: index + 1, seq: outSeq, text: authored })]);
     return true;
   } catch (error) {
     if (gen !== streamGen) return false;

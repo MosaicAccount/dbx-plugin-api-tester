@@ -8,8 +8,9 @@
    * 下载入口不在这里：只有拿到文件响应之后才知道该不该给下载，见 ResponsePanel。
    */
   import SelectMenu from "./SelectMenu.svelte";
-  import { HTTP_METHODS } from "../lib/model.js";
-  import { cancelCurrentRequest, cancelDownload, patchHttp, sendHttp } from "../lib/store.js";
+  import TemplateInput from "./TemplateInput.svelte";
+  import { HTTP_METHODS, methodTone } from "../lib/model.js";
+  import { cancelCurrentRequest, cancelDownload, patchHttp, sendHttp, state as appState } from "../lib/store.js";
 
   let { t, http, sending = false, canceling = false, download = null } = $props();
 
@@ -17,25 +18,29 @@
   const downloading = $derived(Boolean(download));
 
   const methodItems = $derived(
-    [...new Set([...HTTP_METHODS, http.method])].map((method) => ({ value: method, label: method })),
+    [...new Set([...HTTP_METHODS, http.method])].map((method) => ({
+      value: method,
+      label: method,
+      labelTone: methodTone(method),
+    })),
   );
 </script>
 
 <div class="request-bar">
   <SelectMenu
+    class="method-menu"
     items={methodItems}
     value={http.method}
     ariaLabel="HTTP method"
     onchange={(value) => patchHttp({ method: value })}
   />
-  <input
-    class="input url-input"
-    type="text"
-    spellcheck="false"
-    placeholder={t("urlPlaceholder")}
-    aria-label="URL"
+  <TemplateInput
+    wrapperClass="url-input"
     value={http.url}
-    oninput={(event) => patchHttp({ url: event.currentTarget.value })}
+    placeholder={t("urlPlaceholder")}
+    ariaLabel="URL"
+    variables={$appState.variables}
+    oninput={(value) => patchHttp({ url: value })}
     onkeydown={(event) => {
       if (event.key !== "Enter") return;
       event.preventDefault();

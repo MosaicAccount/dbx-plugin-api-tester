@@ -5,6 +5,8 @@
  * 再对每段文本做 HTML 转义，绝不把原始输入直接拼进 HTML。
  */
 
+import { VARIABLE_NAME_PATTERN, activeVariables } from "./model.js";
+
 const HIGHLIGHT_LIMIT = 200000;
 
 export function escapeHTML(text) {
@@ -12,6 +14,25 @@ export function escapeHTML(text) {
     /[&<>"']/g,
     (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character],
   );
+}
+
+/**
+ * 给已经转义 / 高亮过的 HTML 里的 `{{name}}` 套上颜色。
+ *
+ * 只匹配名字合法、不跨大括号的标记；HTML 标签属性里不会出现 `{{`，所以直接
+ * 对高亮后的字符串做替换是安全的。未定义的变量标红，已定义的标绿。
+ *
+ * @param {string} html
+ * @param {Map<string, string> | object | null} variables
+ */
+export function highlightTemplates(html, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  return String(html ?? "").replace(/\{\{([^{}]*)\}\}/g, (whole, rawName) => {
+    const name = String(rawName || "").trim();
+    if (!name || !VARIABLE_NAME_PATTERN.test(name)) return whole;
+    const state = map.has(name) ? "is-defined" : "is-missing";
+    return `<span class="template-token ${state}">${whole}</span>`;
+  });
 }
 
 /**

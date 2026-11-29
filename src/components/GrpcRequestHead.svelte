@@ -10,6 +10,7 @@
    */
   import * as host from "../lib/host.js";
   import SelectMenu from "./SelectMenu.svelte";
+  import TemplateInput from "./TemplateInput.svelte";
   import {
     PROTO_FILE_COUNT_LIMIT,
     PROTO_FILE_LIMIT,
@@ -34,6 +35,7 @@
     setGrpcSchemaMode,
     setGrpcService,
     showToast,
+    state as appState,
   } from "../lib/store.js";
 
   let {
@@ -296,14 +298,13 @@
   ondrop={onFileDrop}
 >
   <div class="request-bar">
-    <input
-      class="input url-input"
-      type="text"
-      spellcheck="false"
-      placeholder={t("targetPlaceholder")}
-      aria-label={t("grpcTargetLabel")}
+    <TemplateInput
+      wrapperClass="url-input"
       value={grpc.target}
-      oninput={(event) => onTargetInput(event.currentTarget.value)}
+      placeholder={t("targetPlaceholder")}
+      ariaLabel={t("grpcTargetLabel")}
+      variables={$appState.variables}
+      oninput={onTargetInput}
       onkeydown={(event) => {
         if (event.key !== "Enter") return;
         event.preventDefault();

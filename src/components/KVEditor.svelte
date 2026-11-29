@@ -5,7 +5,8 @@
    * 只发事件、不改数据，所有变更都交给 store 的 patchKV / removeKV，
    * 这样这一份组件同时服务三处表单，行为不会各自漂移。
    */
-  import { appendKVOnEnter, patchKV, removeKV } from "../lib/store.js";
+  import TemplateInput from "./TemplateInput.svelte";
+  import { appendKVOnEnter, patchKV, removeKV, state as appState } from "../lib/store.js";
 
   let { t, scope, listName, rows = [], namePlaceholder = "", valuePlaceholder = "" } = $props();
 
@@ -32,22 +33,20 @@
         aria-label={t("enabled")}
         onchange={(event) => patchKV(scope, listName, index, { enabled: event.currentTarget.checked })}
       />
-      <input
-        class="input"
+      <TemplateInput
         value={row.name}
         placeholder={namePlaceholder || t("key")}
-        spellcheck="false"
-        aria-label={namePlaceholder || t("key")}
-        oninput={(event) => patchKV(scope, listName, index, { name: event.currentTarget.value })}
+        ariaLabel={namePlaceholder || t("key")}
+        variables={$appState.variables}
+        oninput={(value) => patchKV(scope, listName, index, { name: value })}
         onkeydown={(event) => onKey(event, index)}
       />
-      <input
-        class="input"
+      <TemplateInput
         value={row.value}
         placeholder={valuePlaceholder || t("value")}
-        spellcheck="false"
-        aria-label={valuePlaceholder || t("value")}
-        oninput={(event) => patchKV(scope, listName, index, { value: event.currentTarget.value })}
+        ariaLabel={valuePlaceholder || t("value")}
+        variables={$appState.variables}
+        oninput={(value) => patchKV(scope, listName, index, { value })}
         onkeydown={(event) => onKey(event, index)}
       />
       <button

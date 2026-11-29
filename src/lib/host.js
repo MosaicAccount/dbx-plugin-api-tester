@@ -155,18 +155,23 @@ async function readHandleResult(transfer, handle, maxBytes) {
  *
  * 返回 null 表示宿主没有 fileTransfer（调用方应退回浏览器文件选择器）；
  * 返回空数组表示用户取消了选择。传输按分块读，避免一次性占满内存。
- * @returns {Promise<{ name: string, content: string }[] | null>}
+ * @returns {Promise<{ name: string, content: string, error?: string }[] | null>}
  */
-export async function pickProtoFiles(options = {}) {
+export async function pickTextFiles(options = {}) {
   const transfer = plugin?.fileTransfer;
   if (!transfer || typeof transfer.pick !== "function") return null;
 
   const maxBytes = Number(options.maxBytes) || 0;
-  const selection = await transfer.pick({ multiple: true });
+  const selection = await transfer.pick({ multiple: options.multiple === true });
   const handles = Array.isArray(selection?.files) ? selection.files : [];
   const results = [];
   for (const handle of handles) results.push(await readHandleResult(transfer, handle, maxBytes));
   return results;
+}
+
+/** 选择并读取 .proto 文件；参数与返回值同 pickTextFiles。 */
+export async function pickProtoFiles(options = {}) {
+  return pickTextFiles({ multiple: true, maxBytes: options.maxBytes });
 }
 
 /** 把二进制分块拼成 base64；分块拼接避免 apply 参数过多导致栈溢出。 */
@@ -376,11 +381,76 @@ export async function createFileSink(descriptor = {}) {
 }
 
 /**
+ * 把一段文本写成用户选定的本地文件。
+ *
+ * 编辑器跑在不透明源 iframe 里，没有下载 API，也不能用 `navigator.clipboard`；
+ * 所以统一走宿主的 beginSave / write / finish。返回值刻意分成四种结果而不是布尔值：
+ * 调用方需要区分"用户取消"（不该提示）、"宿主不支持"（要退回剪贴板）与真正失败。
+ *
+ * @param {string} name 建议文件名
+ * @param {string} text 文件内容（UTF-8）
+ * @param {{ contentType?: string }} [options]
+ * @returns {Promise<"saved" | "canceled" | "unsupported" | "failed">}
+ */
+export async function saveTextFile(name, text, options = {}) {
+  if (!canSaveFiles()) return "unsupported";
+  const bytes = new TextEncoder().encode(String(text ?? ""));
+  let sink;
+  try {
+    sink = await createFileSink({ name, contentType: options.contentType, size: bytes.length });
+  } catch {
+    return "failed";
+  }
+  // 宿主没有 fileTransfer，或用户在系统保存对话框里取消了选择。
+  if (!sink) return "canceled";
+  try {
+    const chunk = Math.max(1, Number(sink.chunkBytes) || DOWNLOAD_CHUNK_DEFAULT);
+    for (let offset = 0; offset < bytes.length; offset += chunk) {
+      await sink.write(bytesToBase64(bytes.subarray(offset, offset + chunk)));
+    }
+    await sink.finish();
+    return "saved";
+  } catch {
+    try {
+      await sink.cancel();
+    } catch {
+      // 取消失败不影响结果：这次没有落盘。
+    }
+    return "failed";
+  }
+}
+
+/**
+ * 用浏览器下载把文本落成文件。
+ *
+ * 宿主没有 fileTransfer（例如 dev 调试页）时的保存手段：导出应当产出文件，
+ * 而不是让用户从剪贴板里自己粘。返回是否成功发起下载。
+ */
+export function downloadTextFile(name, text, contentType = "application/json") {
+  try {
+    const blob = new Blob([String(text ?? "")], { type: `${contentType};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = String(name || "export.json");
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    // 立刻 revoke 会让部分内核来不及读取，留一点时间再回收。
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 监听桌面端系统拖放。返回取消订阅函数；宿主不支持时返回 null。
  *
  * 桌面宿主会接管落到工作台上的系统拖拽，此时 DOM drop 收不到文件，必须用这条通道。
  */
-export function onProtoFileDrop(handler, options = {}) {
+export function onTextFileDrop(handler, options = {}) {
   const transfer = plugin?.fileTransfer;
   if (!transfer || typeof transfer.onDrop !== "function") return null;
   const maxBytes = Number(options.maxBytes) || 0;
@@ -395,6 +465,11 @@ export function onProtoFileDrop(handler, options = {}) {
       // 展示层自己的错误提示已经覆盖；这里只保证宿主回调不产生未处理的 rejection。
     }
   });
+}
+
+/** 选择并读取 .proto 文件的拖放通道；参数同 onTextFileDrop。 */
+export function onProtoFileDrop(handler, options = {}) {
+  return onTextFileDrop(handler, options);
 }
 
 /**

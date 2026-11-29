@@ -32,6 +32,7 @@
     removeGrpcProtoFile,
     saveCurrent,
     sendHttp,
+    setActiveEnvironment,
     setHistoryRatio,
     setProtocol,
     setSplit,
@@ -49,6 +50,8 @@
     methodTone,
     normalizeFolder,
     protocolTone,
+    resolveGrpcTemplates,
+    resolveHttpTemplates,
     shouldShowMethod,
     suggestName,
     toSnapshot,
@@ -60,15 +63,16 @@
   import GrpcRequestHead from "./components/GrpcRequestHead.svelte";
   import GrpcPanel from "./components/GrpcPanel.svelte";
   import ResponsePanel from "./components/ResponsePanel.svelte";
-  import SettingsDialog from "./components/SettingsDialog.svelte";
+  import VariablesDialog from "./components/VariablesDialog.svelte";
+  import SelectMenu from "./components/SelectMenu.svelte";
   import Modal from "./components/Modal.svelte";
 
   const t = $derived($tStore);
 
   /** 当前模态框请求；null 表示不显示。 */
   let dialog = $state(null);
-  /** 设置弹窗是否打开。 */
-  let settingsOpen = $state(false);
+  /** 变量与环境弹窗是否打开。 */
+  let variablesOpen = $state(false);
   /** 新建菜单。 */
   let sideMenu = $state(null);
   /** 侧栏拖拽中的请求与指针位置；null 表示没有拖拽。 */
@@ -96,6 +100,23 @@
       ? `${$appState.activeFolder ? `${$appState.activeFolder} / ` : ""}${$appState.activeName}`
       : t("untitled"),
   );
+
+  /** 顶栏环境下拉：第一项表示"不使用环境"。 */
+  const environmentItems = $derived.by(() => {
+    const items = [{ value: "", label: t("noEnvironment") }];
+    for (const env of $appState.variables.environments) items.push({ value: env.id, label: env.name });
+    return items;
+  });
+
+  /** 当前请求里所有引用了但当前环境（含全局）没有定义的变量，用于顶栏告警。 */
+  const missingVariables = $derived.by(() => {
+    const s = $appState;
+    const resolved =
+      s.protocol === "grpc"
+        ? resolveGrpcTemplates(s.grpc, s.variables)
+        : resolveHttpTemplates(s.http, s.variables);
+    return resolved.missing;
+  });
 
   function detectLocale(value) {
     return String(value ?? host.hostLocale()).toLowerCase().startsWith("zh") ? "zh" : "en";
@@ -593,9 +614,25 @@
         </div>
         <div class="topbar-title">{title}</div>
         <div class="topbar-actions">
-          <button class="btn btn-ghost btn-sm" type="button" title={t("settings")} onclick={() => (settingsOpen = true)}>
-            {t("settings")}
-          </button>
+          <!-- 环境下拉同时是「管理变量」入口：省掉一个常驻按钮，也让变量和环境在
+               概念上绑在一起。 -->
+          <div
+            class="topbar-env"
+            class:is-invalid={missingVariables.length > 0}
+            title={missingVariables.length
+              ? t("variablesMissingTooltip", { names: missingVariables.join(t("listSeparator")) })
+              : undefined}
+          >
+            <SelectMenu
+              items={environmentItems}
+              value={$appState.variables.activeEnvironmentId}
+              placeholder={t("noEnvironment")}
+              ariaLabel={t("environment")}
+              actionLabel={t("manageVariables")}
+              onaction={() => (variablesOpen = true)}
+              onchange={(value) => setActiveEnvironment(value)}
+            />
+          </div>
           <button
             class="btn btn-ghost btn-sm"
             type="button"
@@ -703,8 +740,13 @@
   </div>
 {/if}
 
-{#if settingsOpen}
-  <SettingsDialog {t} settings={$appState.settings} onclose={() => (settingsOpen = false)} />
+{#if variablesOpen}
+  <VariablesDialog
+    {t}
+    variables={$appState.variables}
+    activeEnvironmentId={$appState.variables.activeEnvironmentId}
+    onclose={() => (variablesOpen = false)}
+  />
 {/if}
 
 {#if dialog}
