@@ -7,16 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/net/html/charset"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/transform"
 
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
 	"github.com/jlian/dbx-plugin-api-tester/internal/values"
@@ -31,6 +35,13 @@ const (
 	defaultMaxRedirects  = 10
 	maxRedirectsLimit    = 20
 )
+
+// errTooManyRedirects 是 CheckRedirect 的哨兵错误。
+//
+// 用哨兵而不是普通 fmt.Errorf：client.Do 会把重定向回调的错误包进 *url.Error，
+// 只有 errors.Is 才能稳定识别；否则它会被 httpTransportError 归成 network，
+// 让用户以为网络有问题。
+var errTooManyRedirects = errors.New("too many redirects")
 
 type SendParams struct {
 	Method          string            `json:"method"`
@@ -165,11 +176,16 @@ type SendResult struct {
 	BodyText    string            `json:"bodyText,omitempty"`
 	BodyBase64  string            `json:"bodyBase64,omitempty"`
 	ContentType string            `json:"contentType,omitempty"`
-	SizeBytes   int64             `json:"sizeBytes"`
-	Truncated   bool              `json:"truncated"`
-	ElapsedMs   int64             `json:"elapsedMs"`
-	Redirects   []Redirect        `json:"redirects"`
-	ReceivedAt  string            `json:"receivedAt"`
+	// ContentEncoding 是响应里剩余的 Content-Encoding。
+	//
+	// 非空说明传输层没有（或没有能力）透明解压，响应体仍是压缩字节；前端据此
+	// 提示"这是原始压缩数据"，避免用户把乱码当成服务端返回的正文。
+	ContentEncoding string     `json:"contentEncoding,omitempty"`
+	SizeBytes       int64      `json:"sizeBytes"`
+	Truncated       bool       `json:"truncated"`
+	ElapsedMs       int64      `json:"elapsedMs"`
+	Redirects       []Redirect `json:"redirects"`
+	ReceivedAt      string     `json:"receivedAt"`
 }
 
 // BuildVersion 由 main 注入，避免此包反向依赖插件身份常量。
@@ -235,7 +251,8 @@ func SendWithUploads(ctx context.Context, params SendParams, uploads UploadResol
 			return http.ErrUseLastResponse
 		}
 		if len(via) > maxRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			// 带上限值：前端提示里要能告诉用户"现在是 10 跳"，而不是只说失败。
+			return fmt.Errorf("%w: stopped after %d redirects", errTooManyRedirects, maxRedirects)
 		}
 		if request.Response != nil {
 			redirects = append(redirects, Redirect{
@@ -274,26 +291,10 @@ func SendWithUploads(ctx context.Context, params SendParams, uploads UploadResol
 		request.GetBody = body.open
 	}
 
-	userAgentSet := false
-	for _, header := range params.Headers {
-		name := strings.TrimSpace(header.Name)
-		if name == "" {
-			continue
-		}
-		if textproto.CanonicalMIMEHeaderKey(name) == "" {
-			return nil, apperr.Invalid(fmt.Sprintf("Invalid header name %q", name))
-		}
-		if !validHeaderValue(header.Value) {
-			return nil, apperr.Invalid(fmt.Sprintf("Header %q contains an invalid value", name))
-		}
-		if strings.EqualFold(name, "Host") {
-			request.Host = header.Value
-			continue
-		}
-		if strings.EqualFold(name, "User-Agent") {
-			userAgentSet = true
-		}
-		request.Header.Add(name, header.Value)
+	userAgentSet, headerFailure := applyUserHeaders(request, params.Headers)
+	if headerFailure != nil {
+		_ = bodyReader.Close()
+		return nil, headerFailure
 	}
 	if !userAgentSet {
 		request.Header.Set("User-Agent", "DBX-API-Tester/"+Version())
@@ -314,6 +315,15 @@ func SendWithUploads(ctx context.Context, params SendParams, uploads UploadResol
 		if failure := contextFailure(ctx); failure != nil {
 			return nil, failure
 		}
+		// 重定向超限要先于通用传输错误判断：它是策略限制，不是网络故障，
+		// 分类错了前端就会把用户引到检查 DNS/证书的方向。
+		if errors.Is(err, errTooManyRedirects) {
+			return nil, apperr.Upstream(
+				apperr.KindTooManyRedirects,
+				"Stopped after more than %d redirects; raise the limit or disable following redirects",
+				maxRedirects,
+			)
+		}
 		return nil, httpTransportError(err)
 	}
 	defer response.Body.Close()
@@ -332,27 +342,31 @@ func SendWithUploads(ctx context.Context, params SendParams, uploads UploadResol
 	elapsed := time.Since(started)
 
 	contentType := response.Header.Get("Content-Type")
-	bodyKind := classifyBody(data, contentType)
+	// Content-Encoding 必须带出去：它为真时 bodyKind 一定是 binary，前端据此
+	// 告诉用户"这是压缩后的原始字节"，而不是让人对着 base64 猜。
+	contentEncoding := contentEncodingLabel(response.Header.Get("Content-Encoding"))
+	bodyKind, bodyText := classifyBody(data, contentType, contentEncoding)
 	// 协商结果只有响应说得准：HTTP/2 下 request.Proto 仍是 HTTP/1.1。
 	sent.HTTPVersion = response.Proto
 	result := &SendResult{
-		Status:      response.StatusCode,
-		StatusText:  statusText(response),
-		HTTPVersion: response.Proto,
-		URL:         response.Request.URL.String(),
-		Request:     sent,
-		Headers:     headerEntries(response.Header),
-		BodyKind:    bodyKind,
-		ContentType: contentType,
-		SizeBytes:   int64(len(data)),
-		Truncated:   truncated,
-		ElapsedMs:   elapsed.Milliseconds(),
-		Redirects:   redirects,
-		ReceivedAt:  time.Now().UTC().Format(time.RFC3339),
+		Status:          response.StatusCode,
+		StatusText:      statusText(response),
+		HTTPVersion:     response.Proto,
+		URL:             response.Request.URL.String(),
+		Request:         sent,
+		Headers:         headerEntries(response.Header),
+		BodyKind:        bodyKind,
+		ContentType:     contentType,
+		ContentEncoding: contentEncoding,
+		SizeBytes:       int64(len(data)),
+		Truncated:       truncated,
+		ElapsedMs:       elapsed.Milliseconds(),
+		Redirects:       redirects,
+		ReceivedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	switch bodyKind {
 	case "text":
-		result.BodyText = string(data)
+		result.BodyText = bodyText
 	case "binary":
 		result.BodyBase64 = base64.StdEncoding.EncodeToString(data)
 	}
@@ -408,10 +422,14 @@ func requestBody(params SendParams, uploads UploadResolver) (*bodyPlan, *apperr.
 
 	var body []byte
 	switch encoding {
-	case "", "none":
-		if params.BodyText != "" {
-			body = []byte(params.BodyText)
-		}
+	case "":
+		// 空字符串是旧调用（只填 bodyText、没有 bodyEncoding）的写法：按文本发送，
+		// 保持兼容，不要把它也当成 none。
+		body = []byte(params.BodyText)
+	case "none":
+		// 用户明确选了"无正文"：界面上可能还留着上次输入的 bodyText，旧实现会把
+		// 它偷偷发出去，与选择矛盾。这里强制空正文，sent 摘要也随之变成 empty。
+		body = nil
 	case "text", "utf8", "utf-8":
 		body = []byte(params.BodyText)
 	case "base64":
@@ -675,6 +693,75 @@ func statusText(response *http.Response) string {
 	return response.Status
 }
 
+// validHeaderFieldName 按 RFC 7230 的 token 规则校验头名。
+//
+// 不能用 textproto.CanonicalMIMEHeaderKey(name) == "" 判非法：该函数遇到非法
+// 字节时返回原串而不是空串，"Bad Header"、"X:Y" 这类名字会一路漏到 client.Do，
+// 最后报 "net/http: invalid header field name" 并被误分类成 network。
+func validHeaderFieldName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for index := 0; index < len(name); index++ {
+		character := name[index]
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= 'A' && character <= 'Z',
+			character >= '0' && character <= '9':
+			continue
+		}
+		switch character {
+		// tchar 里的符号部分，见 RFC 7230 §3.2.6。
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isWireManagedHeader 报告某个头是否由 net/http 按真实报文自行写入。
+//
+// Content-Length 由 request.ContentLength 决定，Transfer-Encoding 由传输层决定：
+// 用户手填的值不会上线，收进 request.Header 只会让"实际请求"面板展示假值。
+func isWireManagedHeader(name string) bool {
+	return strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding")
+}
+
+// applyUserHeaders 把用户填的请求头写到 request 上，并返回用户是否自带 User-Agent。
+//
+// 校验必须在参数边界做完：非法的头名/头值一旦留给 client.Do，只会得到传输层
+// 错误，既丢了准确的 kind，也没法告诉用户是哪一行填错了。空名字以前被静默
+// 跳过，但"有值没名字"的行大概率是误输入，静默丢弃同样会让用户以为发出去了。
+func applyUserHeaders(request *http.Request, headers []values.KeyValue) (bool, *apperr.Error) {
+	userAgentSet := false
+	for _, header := range headers {
+		name := strings.TrimSpace(header.Name)
+		if name == "" {
+			return false, apperr.Invalid("Header name is required")
+		}
+		if !validHeaderFieldName(name) {
+			return false, apperr.Invalid(fmt.Sprintf("Invalid header name %q", name))
+		}
+		if !validHeaderValue(header.Value) {
+			return false, apperr.Invalid(fmt.Sprintf("Header %q contains an invalid value", name))
+		}
+		// Host 是唯一一个"用户可覆盖、但不在 request.Header 里"的头。
+		if strings.EqualFold(name, "Host") {
+			request.Host = header.Value
+			continue
+		}
+		if isWireManagedHeader(name) {
+			continue
+		}
+		if strings.EqualFold(name, "User-Agent") {
+			userAgentSet = true
+		}
+		request.Header.Add(name, header.Value)
+	}
+	return userAgentSet, nil
+}
+
 func validHeaderValue(value string) bool {
 	for index := 0; index < len(value); index++ {
 		character := value[index]
@@ -708,12 +795,23 @@ func headerEntries(header http.Header) []values.KeyValue {
 // Host 和 Content-Length 不在 request.Header 里（分别放在 request.Host 和
 // request.ContentLength），但在线上报文里一定有，所以显式补成条目——顺序也按
 // 报文习惯把 Host 放第一行，其余按名字排序。
+//
+// Content-Length / Transfer-Encoding 在写入 request.Header 前已被丢弃，这里再
+// 过滤一次：它们是按 wire 真实值补出来的，任何来自用户的同名项都必须消失，
+// 否则面板会显示一个从未发出去的 999 或 chunked。
 func sentRequest(request *http.Request) *SentRequest {
 	host := request.Host
 	if host == "" {
 		host = request.URL.Host
 	}
-	entries := headerEntries(request.Header)
+	source := headerEntries(request.Header)
+	entries := make([]values.KeyValue, 0, len(source)+1)
+	for _, entry := range source {
+		if isWireManagedHeader(entry.Name) {
+			continue
+		}
+		entries = append(entries, entry)
+	}
 	if request.ContentLength > 0 {
 		entries = append(entries, values.KeyValue{
 			Name:  "Content-Length",
@@ -728,12 +826,13 @@ func sentRequest(request *http.Request) *SentRequest {
 	}
 }
 
-func classifyBody(data []byte, contentType string) string {
-	if len(data) == 0 {
-		return "empty"
-	}
+// textualContentType 判断 Content-Type 是否属于"应当按文本处理"的家族。
+//
+// 它只决定"值不值得按 charset 解码"，不决定最终 kind：真正的 backstop 是
+// looksLikeUTF8Text。
+func textualContentType(contentType string) bool {
 	lower := strings.ToLower(contentType)
-	textual := strings.HasPrefix(lower, "text/") ||
+	return strings.HasPrefix(lower, "text/") ||
 		strings.Contains(lower, "json") ||
 		strings.Contains(lower, "xml") ||
 		strings.Contains(lower, "javascript") ||
@@ -741,10 +840,125 @@ func classifyBody(data []byte, contentType string) string {
 		strings.Contains(lower, "graphql") ||
 		strings.Contains(lower, "yaml") ||
 		strings.Contains(lower, "csv")
-	if textual || (utf8.Valid(data) && !bytes.ContainsRune(data, 0)) {
-		return "text"
+}
+
+// looksLikeUTF8Text 是"没有可靠编码信息时能否当文本"的唯一兜底规则。
+//
+// NUL 是二进制数据的强信号：U+0000 虽然是一段合法 UTF-8，但正文里几乎不会
+// 出现，一旦出现就说明这更可能是压缩/序列化后的字节。
+func looksLikeUTF8Text(data []byte) bool {
+	return utf8.Valid(data) && !bytes.ContainsRune(data, 0)
+}
+
+// utf8BOM 是 UTF-8 的字节序标记（U+FEFF 的编码）。
+//
+// x/net/html/charset 判定 BOM 后仍可能原样透传（UTF-8 BOM 走的是 Nop 解码器），
+// 所以解码之后要自己摘掉，否则界面正文会以一个不可见字符开头。
+var utf8BOM = []byte{0xef, 0xbb, 0xbf}
+
+// declaredCharset 取出 Content-Type 里声明的 charset，并解析成可用编码。
+//
+// 只认 html/charset 能解析的标准标签：写了不认识的 charset 时不能硬解，
+// 否则等于拿错误编码去猜。
+func declaredCharset(contentType string) (encoding.Encoding, bool) {
+	if strings.TrimSpace(contentType) == "" {
+		return nil, false
 	}
-	return "binary"
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, false
+	}
+	label := strings.TrimSpace(params["charset"])
+	if label == "" {
+		return nil, false
+	}
+	enc, _ := charset.Lookup(label)
+	return enc, enc != nil
+}
+
+// decodeWithEncoding 用给定编码把字节转成 UTF-8。
+//
+// 失败有两种：解码器报错（字节不符合该编码），或解出来的东西仍不是合法
+// UTF-8/含 NUL。两种都按二进制处理——返回半个字符或乱码比 base64 更难用。
+func decodeWithEncoding(data []byte, enc encoding.Encoding) (string, bool) {
+	decoded, _, err := transform.Bytes(enc.NewDecoder(), data)
+	if err != nil {
+		return "", false
+	}
+	decoded = bytes.TrimPrefix(decoded, utf8BOM)
+	if !looksLikeUTF8Text(decoded) {
+		return "", false
+	}
+	return string(decoded), true
+}
+
+// decodeTextBody 尝试把响应体转成 UTF-8，第二个返回值表示能否按文本展示。
+//
+// 编码来源的优先级：Content-Type 声明的 charset → UTF-8 自证（合法且无 NUL）
+// → 正文自带线索（BOM / HTML meta charset）。都不成立时宁可退回二进制：
+// charset.DetermineEncoding 的兜底是 windows-1252，它几乎能把任意字节"解码
+// 成功"，用它硬解只会把真正的二进制或未知编码变成看似正常的乱码。
+func decodeTextBody(data []byte, contentType string) (string, bool) {
+	if enc, ok := declaredCharset(contentType); ok {
+		return decodeWithEncoding(data, enc)
+	}
+	if looksLikeUTF8Text(data) {
+		return string(bytes.TrimPrefix(data, utf8BOM)), true
+	}
+	enc, name, certain := charset.DetermineEncoding(data, contentType)
+	// windows-1252 是"什么都没找到"时的兜底；prescan 找到 <meta charset> 时
+	// certain 也是 false，但 name 会指向具体编码，那种结果可以信。
+	if !certain && (name == "" || name == "windows-1252") {
+		return "", false
+	}
+	return decodeWithEncoding(data, enc)
+}
+
+// contentEncodingLabel 规整 Content-Encoding 头。
+//
+// identity 等于没压缩，按空值处理；其余保留规范化后的标签，供前端展示"这段
+// 正文仍是压缩字节"。
+func contentEncodingLabel(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, ",")
+	effective := make([]string, 0, len(parts))
+	for _, part := range parts {
+		label := strings.ToLower(strings.TrimSpace(part))
+		if label == "" || label == "identity" {
+			continue
+		}
+		effective = append(effective, label)
+	}
+	return strings.Join(effective, ", ")
+}
+
+// classifyBody 判断响应体该按文本还是二进制呈现，文本时一并给出 UTF-8 正文。
+//
+// contentEncoding 非空说明传输层没有透明解压：Go 只在自己加了 Accept-Encoding
+// 时才自动解 gzip 并删掉这个头，所以这里还留着 Content-Encoding（deflate、br，
+// 或用户手填 Accept-Encoding 导致的 gzip）就意味着 data 仍是压缩字节。自己解压
+// 容易和编码协商错位，直接交给前端并保留原始字节更安全。
+func classifyBody(data []byte, contentType, contentEncoding string) (string, string) {
+	if len(data) == 0 {
+		return "empty", ""
+	}
+	if contentEncoding != "" {
+		return "binary", ""
+	}
+	if !textualContentType(contentType) {
+		// 没有文本类型线索时只看字节：合法 UTF-8 且无 NUL 才当文本。
+		if looksLikeUTF8Text(data) {
+			return "text", string(bytes.TrimPrefix(data, utf8BOM))
+		}
+		return "binary", ""
+	}
+	if text, ok := decodeTextBody(data, contentType); ok {
+		return "text", text
+	}
+	return "binary", ""
 }
 
 // contextFailure 优先返回"用户主动终止"或"超时"的明确分类。

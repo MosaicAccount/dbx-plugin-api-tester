@@ -2,16 +2,25 @@ package httptool
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
 	"github.com/jlian/dbx-plugin-api-tester/internal/uploads"
@@ -640,4 +649,411 @@ func manyMultipartFiles(count int, base64Content string) []MultipartFile {
 		})
 	}
 	return files
+}
+
+// headerValues 取出某个头名的全部回显值（大小写不敏感），用于断言"这个头到底
+// 在不在实际请求里"。
+func headerValues(entries []values.KeyValue, name string) []string {
+	found := make([]string, 0, 1)
+	for _, entry := range entries {
+		if strings.EqualFold(entry.Name, name) {
+			found = append(found, entry.Value)
+		}
+	}
+	return found
+}
+
+// 非法头名必须在参数边界被拒绝：交给 client.Do 只会得到
+// "net/http: invalid header field name"，并被 httpTransportError 误判成 network。
+func TestSendRejectsInvalidHeaderNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = writer.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	invalid := []struct {
+		label string
+		name  string
+	}{
+		{label: "space", name: "Bad Header"},
+		{label: "newline", name: "X\nY"},
+		{label: "colon", name: "X:Y"},
+		{label: "empty", name: ""},
+	}
+	for _, testCase := range invalid {
+		t.Run(testCase.label, func(t *testing.T) {
+			_, failure := Send(context.Background(), SendParams{
+				Method:  "GET",
+				URL:     server.URL,
+				Headers: []values.KeyValue{{Name: testCase.name, Value: "x"}},
+			})
+			if failure == nil {
+				t.Fatalf("header name %q should be rejected", testCase.name)
+			}
+			if failure.Code != apperr.CodeInvalidParams {
+				t.Fatalf("header name %q: code = %d, want %d", testCase.name, failure.Code, apperr.CodeInvalidParams)
+			}
+			if failure.Kind != apperr.KindInvalid {
+				t.Fatalf("header name %q: kind = %q, want %q", testCase.name, failure.Kind, apperr.KindInvalid)
+			}
+		})
+	}
+
+	// 对照组：合法 token 不能被误杀，Host 仍然走覆盖请求目标的路径。
+	valid := []struct {
+		label string
+		name  string
+	}{
+		{label: "token", name: "X-Trace"},
+		{label: "host", name: "Host"},
+	}
+	for _, testCase := range valid {
+		t.Run(testCase.label, func(t *testing.T) {
+			value := "trace-1"
+			if testCase.name == "Host" {
+				value = "override.example"
+			}
+			result, failure := Send(context.Background(), SendParams{
+				Method:  "GET",
+				URL:     server.URL,
+				Headers: []values.KeyValue{{Name: testCase.name, Value: value}},
+			})
+			if failure != nil {
+				t.Fatalf("header name %q should be accepted: %v", testCase.name, failure)
+			}
+			if result.Request == nil || !hasHeader(result.Request.Headers, testCase.name, value) {
+				t.Fatalf("header %q is missing from the sent request: %v", testCase.name, result.Request)
+			}
+		})
+	}
+}
+
+// 非 UTF-8 正文必须按 charset 转成 UTF-8 再展示：直接 string(data) 会把 GBK/
+// GB18030/Latin-1 的中文与重音字符变成 U+FFFD。
+func TestSendDecodesNonUTF8TextBodies(t *testing.T) {
+	const chinese = "中文测试"
+	const accents = "café crème"
+
+	encodeWith := func(encoder *encoding.Encoder, text string) []byte {
+		encoded, err := encoder.Bytes([]byte(text))
+		if err != nil {
+			t.Fatalf("cannot encode %q: %v", text, err)
+		}
+		return encoded
+	}
+	bomPayload := append([]byte{0xef, 0xbb, 0xbf}, []byte(chinese)...)
+
+	cases := []struct {
+		label       string
+		contentType string
+		payload     []byte
+		want        string
+	}{
+		{label: "gbk", contentType: "text/plain; charset=gbk", payload: encodeWith(simplifiedchinese.GBK.NewEncoder(), chinese), want: chinese},
+		{label: "gb18030", contentType: "text/plain; charset=gb18030", payload: encodeWith(simplifiedchinese.GB18030.NewEncoder(), chinese), want: chinese},
+		{label: "latin-1", contentType: "text/plain; charset=iso-8859-1", payload: encodeWith(charmap.ISO8859_1.NewEncoder(), accents), want: accents},
+		{label: "utf-8", contentType: "text/plain; charset=utf-8", payload: []byte(chinese), want: chinese},
+		// 带 BOM 但没有 charset 声明：靠 BOM 嗅探出 UTF-8，展示时 BOM 不能留在正文里。
+		{label: "utf-8 bom", contentType: "text/plain", payload: bomPayload, want: chinese},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.label, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Content-Type", testCase.contentType)
+				_, _ = writer.Write(testCase.payload)
+			}))
+			defer server.Close()
+
+			result, failure := Send(context.Background(), SendParams{Method: "GET", URL: server.URL})
+			if failure != nil {
+				t.Fatalf("unexpected error: %v", failure)
+			}
+			if result.BodyKind != "text" {
+				t.Fatalf("bodyKind = %q, want text", result.BodyKind)
+			}
+			if result.BodyText != testCase.want {
+				t.Fatalf("bodyText = %q, want %q", result.BodyText, testCase.want)
+			}
+			if !utf8.ValidString(result.BodyText) {
+				t.Fatalf("bodyText must be valid utf-8: %q", result.BodyText)
+			}
+		})
+	}
+
+	// 非文本类型即使字节"像文本"也不能按编码硬解：必须保留原始字节给 base64。
+	t.Run("binary untouched", func(t *testing.T) {
+		payload := encodeWith(simplifiedchinese.GBK.NewEncoder(), chinese)
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+			writer.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = writer.Write(payload)
+		}))
+		defer server.Close()
+
+		result, failure := Send(context.Background(), SendParams{Method: "GET", URL: server.URL})
+		if failure != nil {
+			t.Fatalf("unexpected error: %v", failure)
+		}
+		if result.BodyKind != "binary" {
+			t.Fatalf("bodyKind = %q, want binary", result.BodyKind)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(result.BodyBase64)
+		if err != nil || !bytes.Equal(decoded, payload) {
+			t.Fatalf("binary body must round-trip through base64: %v", err)
+		}
+	})
+}
+
+// 没被透明解压的压缩响应不能当文本：deflate/br，以及用户手填 Accept-Encoding
+// 导致 Go 不解压 gzip 时，正文仍是压缩字节，按 text 展示会得到一堆乱码。
+func TestSendCompressedResponses(t *testing.T) {
+	payload := []byte(`{"ok":true,"note":"compressed"}`)
+
+	var deflated bytes.Buffer
+	deflateWriter, err := flate.NewWriter(&deflated, flate.DefaultCompression)
+	if err != nil {
+		t.Fatalf("cannot build deflate payload: %v", err)
+	}
+	if _, err := deflateWriter.Write(payload); err != nil {
+		t.Fatalf("cannot write deflate payload: %v", err)
+	}
+	if err := deflateWriter.Close(); err != nil {
+		t.Fatalf("cannot close deflate payload: %v", err)
+	}
+
+	var gzipped bytes.Buffer
+	gzipWriter := gzip.NewWriter(&gzipped)
+	if _, err := gzipWriter.Write(payload); err != nil {
+		t.Fatalf("cannot write gzip payload: %v", err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatalf("cannot close gzip payload: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/deflate":
+			writer.Header().Set("Content-Encoding", "deflate")
+			_, _ = writer.Write(deflated.Bytes())
+		case "/gzip":
+			writer.Header().Set("Content-Encoding", "gzip")
+			_, _ = writer.Write(gzipped.Bytes())
+		default:
+			_, _ = writer.Write(payload)
+		}
+	}))
+	defer server.Close()
+
+	t.Run("deflate stays binary", func(t *testing.T) {
+		result, failure := Send(context.Background(), SendParams{Method: "GET", URL: server.URL + "/deflate"})
+		if failure != nil {
+			t.Fatalf("unexpected error: %v", failure)
+		}
+		if result.BodyKind != "binary" {
+			t.Fatalf("bodyKind = %q, want binary", result.BodyKind)
+		}
+		if result.ContentEncoding != "deflate" {
+			t.Fatalf("contentEncoding = %q, want deflate", result.ContentEncoding)
+		}
+		decoded, decodeError := base64.StdEncoding.DecodeString(result.BodyBase64)
+		if decodeError != nil || !bytes.Equal(decoded, deflated.Bytes()) {
+			t.Fatalf("compressed bytes must round-trip unchanged: %v", decodeError)
+		}
+		if result.BodyText != "" {
+			t.Fatalf("compressed body must not be rendered as text: %q", result.BodyText)
+		}
+	})
+
+	t.Run("gzip is transparently decoded", func(t *testing.T) {
+		result, failure := Send(context.Background(), SendParams{Method: "GET", URL: server.URL + "/gzip"})
+		if failure != nil {
+			t.Fatalf("unexpected error: %v", failure)
+		}
+		// Go 只在"自己加的 Accept-Encoding"时透明解压，并会把 Content-Encoding 删掉。
+		if result.BodyKind != "text" || result.BodyText != string(payload) {
+			t.Fatalf("body = %q (%s), want the decoded json", result.BodyText, result.BodyKind)
+		}
+		if result.ContentEncoding != "" {
+			t.Fatalf("contentEncoding = %q, want empty after transparent decompression", result.ContentEncoding)
+		}
+	})
+
+	t.Run("manual accept-encoding stays binary", func(t *testing.T) {
+		result, failure := Send(context.Background(), SendParams{
+			Method:  "GET",
+			URL:     server.URL + "/gzip",
+			Headers: []values.KeyValue{{Name: "Accept-Encoding", Value: "gzip"}},
+		})
+		if failure != nil {
+			t.Fatalf("unexpected error: %v", failure)
+		}
+		if result.BodyKind != "binary" {
+			t.Fatalf("bodyKind = %q, want binary", result.BodyKind)
+		}
+		if result.ContentEncoding != "gzip" {
+			t.Fatalf("contentEncoding = %q, want gzip", result.ContentEncoding)
+		}
+		decoded, decodeError := base64.StdEncoding.DecodeString(result.BodyBase64)
+		if decodeError != nil {
+			t.Fatalf("body is not valid base64: %v", decodeError)
+		}
+		reader, gzipError := gzip.NewReader(bytes.NewReader(decoded))
+		if gzipError != nil {
+			t.Fatalf("body is not gzip data: %v", gzipError)
+		}
+		inflated, readError := io.ReadAll(reader)
+		_ = reader.Close()
+		if readError != nil || !bytes.Equal(inflated, payload) {
+			t.Fatalf("gzip body must round-trip through the base64 bytes: %v", readError)
+		}
+	})
+}
+
+// bodyEncoding 为 none 是用户明确的"不要正文"：残留的 bodyText 不能偷偷发出去。
+// 空字符串保持旧行为（没有显式选择，按文本发送）以兼容旧调用。
+func TestSendNoneBodyEncodingSendsNoBody(t *testing.T) {
+	var received atomic.Int64
+	var contentLength atomic.Int64
+	var transferEncoding atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		received.Store(int64(len(body)))
+		contentLength.Store(request.ContentLength)
+		transferEncoding.Store(request.TransferEncoding)
+		_, _ = writer.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	result, failure := Send(context.Background(), SendParams{
+		Method:       "POST",
+		URL:          server.URL,
+		BodyEncoding: "none",
+		BodyText:     `{"should":"not be sent"}`,
+	})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if got := received.Load(); got != 0 {
+		t.Fatalf("server received %d body bytes, want 0", got)
+	}
+	if got := contentLength.Load(); got != 0 {
+		t.Fatalf("server saw Content-Length %d, want 0", got)
+	}
+	if encodings, _ := transferEncoding.Load().([]string); len(encodings) != 0 {
+		t.Fatalf("unexpected transfer encoding: %v", encodings)
+	}
+	if result.Request == nil || result.Request.ContentLength != 0 {
+		t.Fatalf("sent request must report an empty body: %+v", result.Request)
+	}
+	if result.Request.Body == nil || result.Request.Body.Kind != "empty" {
+		t.Fatalf("sent body kind = %+v, want empty", result.Request.Body)
+	}
+	if result.Request.Body.Text != "" {
+		t.Fatalf("empty body must not echo text: %q", result.Request.Body.Text)
+	}
+
+	// 兼容路径：encoding 留空时仍按文本发送 bodyText。
+	received.Store(-1)
+	if _, legacyError := Send(context.Background(), SendParams{
+		Method:   "POST",
+		URL:      server.URL,
+		BodyText: "legacy",
+	}); legacyError != nil {
+		t.Fatalf("unexpected error for the legacy body: %v", legacyError)
+	}
+	if got := received.Load(); got != int64(len("legacy")) {
+		t.Fatalf("legacy body changed: server received %d bytes, want %d", got, len("legacy"))
+	}
+}
+
+// "实际请求"面板只能展示真正上线的东西：用户手填的 Content-Length /
+// Transfer-Encoding 不会由 net/http 发送，回显它们等于给用户看假值。
+func TestSendEchoesRealContentLengthOnly(t *testing.T) {
+	var received atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		received.Store(int64(len(body)))
+		_, _ = writer.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	forged := []values.KeyValue{
+		{Name: "Content-Length", Value: "999"},
+		{Name: "Transfer-Encoding", Value: "chunked"},
+	}
+	result, failure := Send(context.Background(), SendParams{
+		Method:   "POST",
+		URL:      server.URL,
+		Headers:  forged,
+		BodyText: "abc",
+	})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if sent := result.Request; sent == nil {
+		t.Fatal("sent request is missing")
+	}
+	if got := result.Request.ContentLength; got != int64(len("abc")) {
+		t.Fatalf("contentLength = %d, want %d", got, len("abc"))
+	}
+	if got := received.Load(); got != int64(len("abc")) {
+		t.Fatalf("server received %d bytes, want %d", got, len("abc"))
+	}
+	lengths := headerValues(result.Request.Headers, "Content-Length")
+	if len(lengths) != 1 || lengths[0] != strconv.Itoa(len("abc")) {
+		t.Fatalf("Content-Length entries = %v, want exactly [3]", lengths)
+	}
+	if transfer := headerValues(result.Request.Headers, "Transfer-Encoding"); len(transfer) != 0 {
+		t.Fatalf("Transfer-Encoding must not be echoed: %v", transfer)
+	}
+}
+
+// 重定向超限不是网络故障：必须分类成 tooManyRedirects，并在消息里带上限值，
+// 前端才能给出"提高上限或关闭跟随"的提示。
+func TestSendRedirectLimit(t *testing.T) {
+	newRedirectServer := func(hops int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			index, _ := strconv.Atoi(strings.TrimPrefix(request.URL.Path, "/hop/"))
+			if index >= hops {
+				_, _ = writer.Write([]byte("done"))
+				return
+			}
+			http.Redirect(writer, request, fmt.Sprintf("/hop/%d", index+1), http.StatusFound)
+		}))
+	}
+
+	t.Run("ten hops are followed", func(t *testing.T) {
+		server := newRedirectServer(10)
+		defer server.Close()
+
+		result, failure := Send(context.Background(), SendParams{Method: "GET", URL: server.URL + "/hop/0"})
+		if failure != nil {
+			t.Fatalf("unexpected error after 10 redirects: %v", failure)
+		}
+		if result.Status != http.StatusOK || result.BodyText != "done" {
+			t.Fatalf("unexpected result: %d %q", result.Status, result.BodyText)
+		}
+		if len(result.Redirects) != 10 {
+			t.Fatalf("redirect chain length = %d, want 10", len(result.Redirects))
+		}
+	})
+
+	t.Run("eleven hops are rejected", func(t *testing.T) {
+		server := newRedirectServer(11)
+		defer server.Close()
+
+		_, failure := Send(context.Background(), SendParams{Method: "GET", URL: server.URL + "/hop/0"})
+		if failure == nil {
+			t.Fatal("expected the redirect limit to trigger")
+		}
+		if failure.Kind != apperr.KindTooManyRedirects {
+			t.Fatalf("kind = %q, want %q (%s)", failure.Kind, apperr.KindTooManyRedirects, failure.Message)
+		}
+		if failure.Code != apperr.CodeUpstream {
+			t.Fatalf("code = %d, want %d", failure.Code, apperr.CodeUpstream)
+		}
+		if !strings.Contains(failure.Message, strconv.Itoa(defaultMaxRedirects)) {
+			t.Fatalf("message %q should mention the limit %d", failure.Message, defaultMaxRedirects)
+		}
+	})
 }
