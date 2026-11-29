@@ -34,9 +34,10 @@ src/
 backend/
   main.go              仅装配：SDK 适配、panic 兜底、错误转换
   internal/apperr/     统一错误码与错误分类（唯一来源）
-  internal/values/     跨包共用类型（KeyValue、ClampInt）
+  internal/values/     跨包共用类型（KeyValue、快照与集合导入导出契约）
   internal/httptool/   HTTP 请求执行
   internal/grpctool/   gRPC 反射、proto 文件编译、动态编解码与调用
+  internal/collection/ OpenAPI / Swagger / Postman 解析与生成（YAML + $ref）
   internal/rpc/        JSON-RPC 分发、方法名登记、参数解码
   sdk/                 官方 Go SDK 固定副本，非升级任务不要改
 scripts/              发布辅助脚本（不参与打包）
@@ -76,6 +77,10 @@ assets/plugin.svg
 - **stdout 只输出 JSON-RPC**，日志一律 `log.Printf` 走 stderr；不得记录凭据、Token、
   metadata 值或请求体。
 - **跨包类型放 `internal/values`**，避免各包重复定义 `KeyValue` 造成结构漂移。
+  集合导入计划 / 导出参数也定义在这里，字段与 `model.js` 的快照形状一致。
+- **集合解析只返回计划，不碰存储**：`internal/collection` 负责文件 ↔ 计划 / 文档，
+  UI 预览确认后才写宿主存储；警告与跳过项用 `{ code, path, detail }` 返回，
+  文案在前端 `COLLECTION_NOTICE_KEYS` 里翻译，不要把英文提示写进后端。
 - 插件 ID 固定 `com.jlian.apitester`；改版本时同步 `manifest.json` 与 `backend/main.go`。
 
 ## 验证
