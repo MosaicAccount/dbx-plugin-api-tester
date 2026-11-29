@@ -3627,6 +3627,13 @@ dialog.modal-backdrop::backdrop {
  * 提示用 popover 呈现（top layer），浏览器会给 [popover] 加一套默认样式：
  * inset:0 + margin:auto 会把提示居中到视口中间，这里复位成"底部居中"。
  */
+.toast[popover] {
+  inset: auto auto 22px 50%;
+  margin: 0;
+  overflow: visible;
+  transform: translateX(-50%);
+}
+
 .toast--error {
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   color: var(--danger);

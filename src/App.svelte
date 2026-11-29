@@ -88,6 +88,8 @@
   let exportResult = $state(null);
   /** 拖入侧栏的集合文件高亮。 */
   let importDropActive = $state(false);
+  /** 轻提示元素；用来把提示提升到 top layer，避免被对话框遮罩盖住。 */
+  let toastEl = $state(null);
   /** 浏览器文件选择器兜底（宿主没有 fileTransfer 时）。 */
   let collectionFileInput = $state(null);
   /** 新建菜单。 */
@@ -170,6 +172,17 @@
   $effect(() => {
     document.documentElement.lang = $locale === "zh" ? "zh-CN" : "en";
     document.title = t("appName");
+  });
+
+  // 提示出现时把它放进 top layer（popover），这样它永远在对话框之上。
+  $effect(() => {
+    void $toastStore;
+    if (!toastEl) return;
+    try {
+      if (!toastEl.matches(":popover-open")) toastEl.showPopover();
+    } catch {
+      // 宿主内核太旧、不支持 popover 时保持普通定位：仍然可见，只是可能被遮罩压暗。
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1012,7 +1025,14 @@
 />
 
 {#if $toastStore}
-  <div class="toast toast--{$toastStore.tone}" role="status">{$toastStore.message}</div>
+  <!-- popover 让提示进入浏览器的 top layer：showModal() 打开的对话框也在 top layer，
+       普通 z-index 压不过它，提示会被遮罩层盖住、变得又暗又模糊。 -->
+  <div
+    class="toast toast--{$toastStore.tone}"
+    role="status"
+    popover="manual"
+    bind:this={toastEl}
+  >{$toastStore.message}</div>
 {/if}
 
 <!-- 拖拽拖影：渲染在 App 顶层，脱离侧栏列表的 overflow 裁切。 -->
