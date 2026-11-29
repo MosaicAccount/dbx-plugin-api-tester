@@ -27,8 +27,8 @@ func TestPingReportsIdentityAndMethods(t *testing.T) {
 	if !ping.OK || ping.ID != "com.jlian.apitester" || ping.Version != "0.0.1" {
 		t.Fatalf("unexpected ping payload: %+v", ping)
 	}
-	if len(ping.Methods) != 16 {
-		t.Fatalf("expected 16 methods, got %v", ping.Methods)
+	if len(ping.Methods) != 18 {
+		t.Fatalf("expected 18 methods, got %v", ping.Methods)
 	}
 }
 
@@ -59,6 +59,8 @@ func TestMalformedParamsReturnsInvalidParams(t *testing.T) {
 		MethodHTTPDownloadStart,
 		MethodHTTPDownloadRead,
 		MethodHTTPDownloadCancel,
+		MethodCollectionParse,
+		MethodCollectionBuild,
 		MethodGRPCStreamOpen,
 		MethodGRPCStreamSend,
 		MethodGRPCStreamWait,

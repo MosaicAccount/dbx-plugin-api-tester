@@ -3128,6 +3128,486 @@ dialog.modal-backdrop::backdrop {
   flex: 1;
 }
 
+/* 导入 / 导出 ----------------------------------------------------------------- */
+
+.side-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 拖入集合文件时给侧栏一个整块高亮：投放目标是"整个侧栏"而不是某一行。 */
+.sidebar.is-drop-target {
+  outline: 2px dashed var(--primary);
+  outline-offset: -4px;
+  background: color-mix(in srgb, var(--primary) 5%, var(--panel));
+}
+
+.modal--import {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  max-height: min(680px, calc(100vh - 48px));
+}
+
+/*
+ * 导出弹窗高度自适应，但「格式 / 接口 / 环境」三段各自固定高度：
+ * 导出结果出现时只把弹窗整体往下撑高，上面的内容不会重新排版、也不会变矮。
+ */
+.modal--export {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: hidden;
+}
+
+/* 底部按钮和上面的下拉框之间要留出呼吸距离，否则看着像粘在一起。 */
+.modal--export .modal-actions {
+  flex: none;
+  margin-top: 14px;
+}
+
+/* 每个区块：标题 + 内容，标题用小号大写字母，区块之间留足间距。 */
+.export-section {
+  flex: none;
+  margin-top: 14px;
+}
+
+/* 接口树这一段也固定高度：结果出现时它不会跟着变矮或变高。 */
+.export-section--scope {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.export-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.export-section-title {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.export-scope-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 已选数量做成一个胶囊，比一行灰字更容易扫到。 */
+.export-selected-chip {
+  border-radius: 999px;
+  padding: 2px 9px;
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 文件语法切换：只有 OpenAPI / Swagger 需要，做成两个小按钮贴在卡片下面。 */
+.export-syntax {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.export-syntax .hint {
+  margin: 0 2px 0 0;
+  font-size: 10.5px;
+}
+
+.export-syntax-item {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.export-syntax-item:hover {
+  color: var(--fg);
+}
+
+.export-syntax-item.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+  color: var(--primary);
+}
+
+/* 格式选择：几张并排的卡片，选中时描边 + 淡底，比下拉框少一次点击。 */
+.export-formats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.export-format {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.export-format:hover {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+}
+
+.export-format.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, transparent);
+}
+
+.export-format-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.export-format-hint {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+/*
+ * 目录树：浅色面板 + 28px 行高。
+ * 行内只有三样东西——复选框、方法标签/文件夹图标、名字，数量贴右边，
+ * 避免中线过多导致"看不懂哪个是目录哪个是接口"。
+ */
+.export-tree {
+  height: min(300px, 34vh);
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--fg) 3%, var(--panel));
+}
+
+/*
+ * 对齐规则（两边名称都落在复选框右侧 54px 处）：
+ *   目录行：6 间距 + 18 小三角 + 6 + 18 图标 + 6 = 54
+ *   接口行：6 间距 + 42 方法标签 + 6            = 54
+ * 标签比"小三角 + 图标"窄不了多少，所以它往左占掉小三角那一列——那列在接口行
+ * 本来就是空的，正好不留缝隙。42px 也刚好放下 OPTIONS / DELETE 这种长方法名。
+ */
+.export-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding-left: calc(6px + var(--depth, 0) * 16px);
+  padding-right: 8px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.export-row:hover {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+
+/* 不能导出的行（gRPC）：弱化并禁止勾选，避免"选了却写不进文件"。 */
+.export-row.is-disabled {
+  opacity: 0.5;
+}
+
+.export-row.is-disabled:hover {
+  background: transparent;
+}
+
+.export-check {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  cursor: pointer;
+}
+
+.export-check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.export-check--empty {
+  width: 13px;
+  height: 13px;
+}
+
+.export-caret {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.export-caret:hover {
+  color: var(--fg);
+}
+
+.export-caret.is-open {
+  transform: rotate(90deg);
+}
+
+/* 目录名整体可点：点名字也展开/收起，不用非得瞄中小三角。 */
+.export-folder {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.export-folder svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.export-name {
+  overflow: hidden;
+  flex: 1;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+/*
+ * 导出结果：固定在弹窗底部的一块窄条。
+ * - 摘要一行不换行（超出省略）；
+ * - 跳过清单最多 3 行，超出自己滚动。
+ * 整个区块高度上限写死，出现与否都不改变弹窗高度。
+ */
+.export-result {
+  flex: none;
+  max-height: 96px;
+  overflow: auto;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--fg) 3%, var(--panel));
+}
+
+/* 选择器要比 .modal p 更具体：那条规则带 white-space: pre-wrap，
+   会把模板里的换行原样渲染出来，摘要就会断成两行。 */
+.export-result .export-result-summary {
+  display: block;
+  margin: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.export-result-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.export-result-list li {
+  margin: 0;
+}
+
+/* 目录后面的数量：淡胶囊，和右侧方法标签区分开，不抢视线。 */
+.export-count {
+  flex: none;
+  min-width: 18px;
+  border-radius: 999px;
+  padding: 0 5px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  text-align: center;
+}
+
+/* 接口行的方法标签：定宽 34px，和目录行"小三角 + 图标"的宽度对齐，
+   这样两边的名称才会落在同一列（GET 与 DELETE 也不会错开）。 */
+.export-row .method-tag {
+  flex: none;
+  width: 42px;
+  max-width: none;
+  padding: 0 1px;
+  font-size: 9px;
+  letter-spacing: 0;
+  text-align: center;
+}
+
+
+.import-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.import-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.import-meta-row .modal-label {
+  flex: none;
+  margin: 0;
+}
+
+.import-file {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-format {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.import-title {
+  overflow: hidden;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.import-chip {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 9px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.import-chip--primary {
+  border-color: color-mix(in srgb, var(--primary) 45%, transparent);
+  color: var(--primary);
+}
+
+.import-chip--warn {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--warning);
+}
+
+.import-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.import-choices {
+  display: flex;
+  gap: 14px;
+  padding-top: 5px;
+}
+
+.import-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.import-notices {
+  min-height: 0;
+  overflow: auto;
+  margin-bottom: 8px;
+}
+
+.import-notices h3 {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.import-notices ul {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding-left: 16px;
+}
+
+.import-notices li {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.import-notice-path {
+  margin-left: 6px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.modal--import .modal-actions {
+  flex: none;
+}
+
 .toast {
   position: fixed;
   left: 50%;
@@ -3143,6 +3623,10 @@ dialog.modal-backdrop::backdrop {
   font-size: 12px;
 }
 
+/*
+ * 提示用 popover 呈现（top layer），浏览器会给 [popover] 加一套默认样式：
+ * inset:0 + margin:auto 会把提示居中到视口中间，这里复位成"底部居中"。
+ */
 .toast--error {
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   color: var(--danger);
@@ -3150,6 +3634,7 @@ dialog.modal-backdrop::backdrop {
 
 .toast--ok {
   border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  color: var(--success);
 }
 
 .toast--warn {

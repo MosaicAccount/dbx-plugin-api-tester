@@ -15,6 +15,8 @@ import {
   byteLength,
   clampNumber,
   collectFolders,
+  COLLECTION_FILE_LIMIT,
+  COLLECTION_REQUEST_LIMIT,
   defaultGrpc,
   defaultHttp,
   defaultSettings,
@@ -37,6 +39,7 @@ import {
   HISTORY_LIMIT,
   HTTP_TIMEOUT_DEFAULT,
   httpContentType,
+  IMPORT_TOTAL_LIMIT,
   jsonIssue,
   MULTIPART_FILE_COUNT_LIMIT,
   MULTIPART_TOTAL_LIMIT,
@@ -110,6 +113,14 @@ function createInitialState() {
      * 也不该把 secret 值复制进历史记录。
      */
     variables: defaultVariables(),
+    /**
+     * 集合导入预览：collection/parse 的产物加源文件名；null 表示没有待确认的导入。
+     * 预览阶段不写任何存储，用户确认后才一次性落库。
+     */
+    importPreview: null,
+    /** 导入 / 导出进行中：按钮据此禁用，避免重复提交。 */
+    importing: false,
+    exporting: false,
     savedIndex: [],
     folderIndex: [],
     historyIndex: [],
@@ -1593,6 +1604,419 @@ export function folderDeleteStats(path) {
   }).length;
   const folders = collectFolders(s.folderIndex, s.savedIndex).filter((candidate) => candidate.startsWith(prefix)).length;
   return { requests, folders };
+}
+
+// ---------------------------------------------------------------------------
+// 集合导入 / 导出
+// ---------------------------------------------------------------------------
+//
+// 解析与生成都在 sidecar（internal/collection）：YAML、$ref、schema 归一化在 Go 里
+// 更可控，前端只负责预览、选择目标目录与冲突策略，以及把结果一次性写进存储。
+
+/** 读取并解析一个集合文件，只生成预览，不写存储。 */
+export async function parseCollectionFile(entry) {
+  if (!host.available || current().importing) return false;
+  const name = String(entry?.name || "").trim() || "collection";
+  if (entry?.error === "size" || byteLength(String(entry?.content || "")) > COLLECTION_FILE_LIMIT) {
+    showToast(t("collectionTooLarge", { size: formatBytes(COLLECTION_FILE_LIMIT) }), "error");
+    return false;
+  }
+  if (entry?.error || !String(entry?.content || "").trim()) {
+    showToast(t("collectionUnreadable", { name }), "error");
+    return false;
+  }
+
+  update((s) => ({ ...s, importing: true }));
+  try {
+    const data = await host.invoke(
+      "collection/parse",
+      { fileName: name, content: entry.content },
+      { timeoutMs: 60000 },
+    );
+    const plan = data?.plan;
+    if (!plan || !Array.isArray(plan.requests)) {
+      showToast(t("collectionParseFailed"), "error");
+      return false;
+    }
+    if (plan.requests.length > COLLECTION_REQUEST_LIMIT) {
+      showToast(t("collectionTooManyRequests", { limit: COLLECTION_REQUEST_LIMIT }), "error");
+      return false;
+    }
+    if (!plan.requests.length) {
+      showToast(t("collectionNoRequests"), "warn");
+      return false;
+    }
+    update((s) => ({ ...s, importPreview: { fileName: name, plan } }));
+    return true;
+  } catch (error) {
+    // 后端的解析错误带行号与原因，原样展示比包一层"导入失败"更有用。
+    showToast(errorMessage(error, t("collectionParseFailed")), "error");
+    return false;
+  } finally {
+    update((s) => ({ ...s, importing: false }));
+  }
+}
+
+/** 放弃预览；不写任何数据。 */
+export function cancelImportPreview() {
+  update((s) => ({ ...s, importPreview: null }));
+}
+
+function joinFolderPath(base, folder) {
+  const left = normalizeFolder(base);
+  const right = normalizeFolder(folder);
+  if (!left) return right;
+  if (!right) return left;
+  return `${left}/${right}`;
+}
+
+/**
+ * 把预览里的请求一次性写进侧栏。
+ *
+ * conflict 默认 copy（重名加序号），另一条可选策略是 skip（跳过重名）。
+ * 整批先算好再写；任何一条写失败都把已写的删掉，不留下半套数据。
+ */
+export async function applyImportPlan(options = {}) {
+  const preview = current().importPreview;
+  if (!preview || current().importing) return false;
+  const plan = preview.plan;
+  const targetFolder = normalizeFolder(options.folder);
+  const conflict = options.conflict === "skip" ? "skip" : "copy";
+  const taken = new Set(current().savedIndex.map((item) => `${normalizeFolder(item.folder)}\u0000${item.name}`));
+
+  const records = [];
+  let skipped = 0;
+  let totalBytes = 0;
+  for (const request of plan.requests) {
+    const folder = joinFolderPath(targetFolder, request.folder);
+    const baseName = String(request.name || "").trim() || t("untitled");
+    let name = baseName;
+    let key = `${folder}\u0000${name}`;
+    if (taken.has(key)) {
+      if (conflict === "skip") {
+        skipped += 1;
+        continue;
+      }
+      let index = 2;
+      while (taken.has(`${folder}\u0000${baseName} (${index})`)) index += 1;
+      name = `${baseName} (${index})`;
+      key = `${folder}\u0000${name}`;
+    }
+    taken.add(key);
+
+    const snapshot = applySnapshot(
+      { protocol: request.protocol, http: request.http, grpc: request.grpc },
+      current().settings,
+    );
+    const record = { ...snapshot, name, folder };
+    let size = 0;
+    try {
+      size = byteLength(JSON.stringify(record));
+    } catch {
+      showToast(t("importFailed"), "error");
+      return false;
+    }
+    if (size > SAVE_LIMIT) {
+      showToast(t("importRequestTooLarge", { name, size: formatBytes(SAVE_LIMIT) }), "error");
+      return false;
+    }
+    totalBytes += size;
+    records.push({ id: uid(), record, name, folder });
+  }
+
+  if (totalBytes > IMPORT_TOTAL_LIMIT) {
+    showToast(
+      t("importTooLarge", { total: formatBytes(totalBytes), limit: formatBytes(IMPORT_TOTAL_LIMIT) }),
+      "error",
+    );
+    return false;
+  }
+  if (!records.length) {
+    showToast(t("importAllSkipped"), "warn");
+    return false;
+  }
+
+  // 逐条写入；失败时回滚已经写入的键。宿主的 storage 没有事务，这是能做到的
+  // 最接近"整批成功或整批不写"的处理。
+  update((cur) => ({ ...cur, importing: true }));
+  const written = [];
+  try {
+    for (const item of records) {
+      const stored = await storage.set(savedKey(item.id), item.record);
+      if (!stored) throw new Error("storage rejected the write");
+      written.push(item.id);
+    }
+  } catch {
+    for (const id of written) await storage.remove(savedKey(id));
+    update((cur) => ({ ...cur, importing: false }));
+    showToast(t("importFailed"), "error");
+    return false;
+  }
+
+  const s = current();
+  let folderIndex = s.folderIndex;
+  for (const item of records) folderIndex = ensureFolderPath(folderIndex, item.folder);
+  const savedIndex = [
+    ...records.map((item) => ({
+      id: item.id,
+      name: item.name,
+      folder: item.folder,
+      protocol: item.record.protocol,
+      method: requestMethod(item.record),
+      summary: summarize(item.record, t("untitled")),
+      updatedAt: Date.now(),
+    })),
+    ...s.savedIndex,
+  ];
+
+  update((cur) => ({ ...cur, savedIndex, folderIndex, importPreview: null, importing: false }));
+  await persistSavedIndex(savedIndex);
+  await persistFolders(folderIndex);
+  expandFolder(targetFolder);
+
+  // 集合级变量（Postman 的 collection variable）导入成新环境并选中：
+  // {{baseUrl}} 这类 URL 从第一条请求起就能直接发送。
+  let environment = null;
+  if (Array.isArray(plan.variables) && plan.variables.length) {
+    environment = createEnvironmentFromImport(plan.title, plan.variables);
+  }
+
+  // 一次导入只留一条轻提示：环境是否建成功、丢了几个变量、跳过了几条重名，
+  // 都合并到同一句里，避免后一条把前一条覆盖掉。
+  const imported = records.length;
+  if (environment?.name) {
+    showToast(
+      environment.dropped
+        ? t("importedWithEnvironmentPartial", {
+            count: imported,
+            environment: environment.name,
+            dropped: environment.dropped,
+          })
+        : t("importedWithEnvironment", { count: imported, environment: environment.name }),
+      environment.dropped ? "warn" : "ok",
+    );
+  } else if (environment) {
+    showToast(
+      t("importedButEnvironmentSkipped", { count: imported, variables: environment.skipped }),
+      "warn",
+    );
+  } else if (skipped) {
+    showToast(t("importedSkippedToast", { count: imported, skipped }), "warn");
+  } else {
+    showToast(t("importedToast", { count: imported }), "ok");
+  }
+  return true;
+}
+
+/**
+ * 把导入计划里的变量写成一个新环境，并切换过去。
+ *
+ * 变量本身不可用时（非法名、单值超长、条数超限）只放弃这个环境，不阻断请求导入：
+ * 集合里的请求仍然有价值，用户可以在变量面板里手工补齐，比整批失败更好。
+ */
+function createEnvironmentFromImport(name, rows) {
+  const normalized = [];
+  let dropped = 0;
+  for (const row of rows) {
+    const variableName = String(row?.name || "").trim();
+    if (!variableName || variableNameIssue(variableName)) {
+      dropped += 1;
+      continue;
+    }
+    normalized.push({
+      name: variableName,
+      value: row.value === undefined || row.value === null ? "" : String(row.value),
+      enabled: true,
+      secret: false,
+    });
+    if (variableRowsIssue(normalized)) {
+      normalized.pop();
+      dropped += 1;
+    }
+  }
+  if (!normalized.length) {
+    // 返回值告诉调用方"请求导入成功、但变量没建成"，由调用方合并成一条提示。
+    return { id: "", name: "", skipped: rows.length, dropped: 0 };
+  }
+  const variables = current().variables;
+  const id = uid();
+  const label = uniqueEnvironmentName(
+    String(name || "").trim() || t("importedEnvironment"),
+    variables.environments,
+  );
+  patchVariables({
+    ...variables,
+    environments: [...variables.environments, { id, name: label, variables: normalized }],
+    activeEnvironmentId: id,
+  });
+  return { id, name: label, skipped: 0, dropped };
+}
+
+/** 导出单条已保存请求时用的快照裁剪：只保留集合文件能表达的字段。 */
+function exportSnapshotItem(entry, record) {
+  const snapshot = applySnapshot(record, current().settings);
+  const item = {
+    name: entry?.name || record?.name || t("untitled"),
+    folder: normalizeFolder(entry?.folder ?? record?.folder),
+    protocol: snapshot.protocol,
+  };
+  if (snapshot.protocol === "http") item.http = exportHttpPayload(snapshot.http);
+  return item;
+}
+
+function exportHttpPayload(http) {
+  const kv = (rows) =>
+    (Array.isArray(rows) ? rows : [])
+      .filter((row) => row && row.enabled !== false && String(row.name || "").trim())
+      .map((row) => ({ name: String(row.name).trim(), value: String(row.value ?? "") }));
+  return {
+    method: http.method,
+    url: http.url,
+    params: kv(http.params),
+    headers: kv(http.headers),
+    bodyType: http.bodyType,
+    bodyText: http.bodyText,
+    // 文件行没有内容可写进集合文件；后端会把它记成"文件部件已跳过"。
+    formRows: (Array.isArray(http.formRows) ? http.formRows : [])
+      .filter((row) => row && row.enabled !== false)
+      .map((row) => ({
+        kind: row.kind === "file" ? "file" : "text",
+        name: String(row.name || ""),
+        value: row.kind === "file" ? "" : String(row.value ?? ""),
+      })),
+  };
+}
+
+/** Postman 集合级变量取当前环境的启用项；没有环境时退回全局变量。 */
+/**
+ * 把某个环境（不传则用当前生效环境）整理成可导出的变量行。
+ *
+ * 停用的行与没有说话名字的行跳过；secret 的值在导出侧会被过滤掉，这里保留标记。
+ */
+function exportVariableRows(variables, environmentId) {
+  // 指定的环境找不到时返回空：宁可少带变量，也不要把全局变量当成那个环境导出去。
+  const env = variables.environments.find((item) => item.id === environmentId);
+  if (!env) return [];
+  const rows = env.variables;
+  return (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && row.enabled !== false && String(row.name || "").trim())
+    .map((row) => ({ name: String(row.name).trim(), value: String(row.value ?? ""), secret: row.secret === true }));
+}
+
+/**
+ * 导出文档的标题（OpenAPI 的 info.title / Postman 的集合名）。
+ *
+ * 只选了一条就用请求名；选中的接口都在同一个目录里就用目录名；
+ * 其余情况用插件名兜底，避免出现"导出 3 条"这种当标题的废话。
+ */
+function defaultExportTitle(entries) {
+  if (entries.length === 1) return entries[0].name || t("appName");
+  const folders = new Set(entries.map((entry) => normalizeFolder(entry.folder)));
+  if (folders.size === 1) {
+    const only = [...folders][0];
+    if (only) return only.split("/").filter(Boolean).pop() || t("appName");
+  }
+  return t("appName");
+}
+
+/**
+ * 生成并保存导出文件。
+ *
+ * requestIds：要导出的已保存请求 id；顺序按侧栏顺序，空数组视为无效。
+ * 需要读每条请求的完整快照，所以这里是异步的；写文件或复制失败时不留下半份状态。
+ *
+ * 成功时返回 `{ exported, skipped, warnings, delivery }`：调用方（导出弹窗）要靠
+ * skipped 把"哪些请求没导出去"列出来，只给一个布尔值会让用户看不到跳过项。
+ */
+export async function buildCollectionExport(options = {}) {
+  if (!host.available || current().exporting) return null;
+  const target = ["openapi3", "swagger2", "postman"].includes(options.target)
+    ? options.target
+    : "openapi3";
+  const s = current();
+  const wanted = new Set(
+    (Array.isArray(options.requestIds) ? options.requestIds : []).map((id) => String(id)),
+  );
+  const entries = s.savedIndex.filter((entry) => wanted.has(entry.id));
+  const items = [];
+
+  // 按侧栏顺序读取，导出文件里的顺序才和界面一致；读不到的条目跳过，
+  // 最后只要有一条成功就继续导，不因为单条损坏把整次导出废掉。
+  for (const entry of entries) {
+    const record = await storage.get(savedKey(entry.id));
+    if (record) items.push(exportSnapshotItem(entry, record));
+  }
+
+  if (!items.length) {
+    // 选中的接口在存储里读不出来：和"侧栏本来就是空的"是两回事，别用同一句话误导用户。
+    showToast(entries.length ? t("exportReadFailed") : t("exportEmpty"), entries.length ? "error" : "warn");
+    return null;
+  }
+  // 整份快照随一条 JSON-RPC 消息过桥；超过桥接上限时先拦，避免调用层报一个
+  // 与"导出"无关的超时/体积错误。
+  try {
+    if (byteLength(JSON.stringify(items)) > BRIDGE_BODY_LIMIT) {
+      showToast(t("exportTooLarge", { size: formatBytes(BRIDGE_BODY_LIMIT) }), "error");
+      return null;
+    }
+  } catch {
+    showToast(t("exportFailed"), "error");
+    return null;
+  }
+
+  const title = String(options.title || "").trim() || defaultExportTitle(entries);
+  // 环境是可选附件：选了就整份变量（不含敏感值）跟着文档走，不选就是空。
+  const variables = options.environmentId ? exportVariableRows(s.variables, options.environmentId) : [];
+
+  update((cur) => ({ ...cur, exporting: true }));
+  try {
+    const result = await host.invoke(
+      "collection/build",
+      { target, syntax: options.syntax === "yaml" ? "yaml" : "json", title, items, variables },
+      { timeoutMs: 60000 },
+    );
+    const exported = Number(result?.exported) || 0;
+    const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+    if (!exported) {
+      // 一条都导不出来：不写空文件，把原因（每种格式支持的请求各不相同）留在结果面板里。
+      showToast(t("exportNothingSuitable"), "warn");
+      return { target, exported: 0, skipped, warnings: Array.isArray(result?.warnings) ? result.warnings : [], delivery: "" };
+    }
+    const content = String(result?.content || "");
+    if (!content.trim()) {
+      showToast(t("exportFailed"), "error");
+      return null;
+    }
+    const fileName = String(result.fileName || "collection.json");
+    // MIME 跟着扩展名走：YAML 存成 application/yaml，系统才会用对的工具打开。
+    const contentType = /\.ya?ml$/i.test(fileName) ? "application/yaml" : "application/json";
+    const delivery = await saveOrCopyText(fileName, content, contentType);
+    if (delivery === "canceled") return null;
+    if (delivery === "failed") {
+      showToast(t("exportFailed"), "error");
+      return null;
+    }
+    const skippedCount = skipped.length;
+    if (skippedCount) {
+      showToast(t("exportedWithSkips", { count: exported, skipped: skippedCount }), "warn");
+    } else if (delivery === "copied") {
+      showToast(t("exportedCopied", { count: exported }), "ok");
+    } else {
+      showToast(t("exportedToast", { count: exported }), "ok");
+    }
+    return {
+      target,
+      exported,
+      skipped: Array.isArray(result.skipped) ? result.skipped : [],
+      warnings: Array.isArray(result.warnings) ? result.warnings : [],
+      delivery,
+    };
+  } catch (error) {
+    showToast(errorMessage(error, t("exportFailed")), "error");
+    return null;
+  } finally {
+    update((cur) => ({ ...cur, exporting: false }));
+  }
 }
 
 // ---------------------------------------------------------------------------

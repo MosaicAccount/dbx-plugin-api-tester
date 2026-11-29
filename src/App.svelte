@@ -12,6 +12,9 @@
   import { t as tStore, locale } from "./lib/i18n.js";
   import * as host from "./lib/host.js";
   import {
+    applyImportPlan,
+    buildCollectionExport,
+    cancelImportPreview,
     clearHistory,
     createFolder,
     deleteFolder,
@@ -28,6 +31,7 @@
     newRequest,
     openHistory,
     openSaved,
+    parseCollectionFile,
     refreshTranslator,
     removeGrpcProtoFile,
     saveCurrent,
@@ -44,9 +48,12 @@
     HISTORY_RATIO_MIN,
   } from "./lib/store.js";
   import {
+    COLLECTION_FILE_LIMIT,
     SAVE_AS_SHORTCUT,
     SAVE_SHORTCUT,
+    collectFolders,
     entryMethod,
+    isCollectionFileName,
     methodTone,
     normalizeFolder,
     protocolTone,
@@ -64,6 +71,8 @@
   import GrpcPanel from "./components/GrpcPanel.svelte";
   import ResponsePanel from "./components/ResponsePanel.svelte";
   import VariablesDialog from "./components/VariablesDialog.svelte";
+  import ImportDialog from "./components/ImportDialog.svelte";
+  import ExportDialog from "./components/ExportDialog.svelte";
   import SelectMenu from "./components/SelectMenu.svelte";
   import Modal from "./components/Modal.svelte";
 
@@ -73,6 +82,14 @@
   let dialog = $state(null);
   /** 变量与环境弹窗是否打开。 */
   let variablesOpen = $state(false);
+  /** 集合导出弹窗是否打开。 */
+  let exportOpen = $state(false);
+  /** 上一次导出的结果（含被跳过的请求）；null 表示还没导出。 */
+  let exportResult = $state(null);
+  /** 拖入侧栏的集合文件高亮。 */
+  let importDropActive = $state(false);
+  /** 浏览器文件选择器兜底（宿主没有 fileTransfer 时）。 */
+  let collectionFileInput = $state(null);
   /** 新建菜单。 */
   let sideMenu = $state(null);
   /** 侧栏拖拽中的请求与指针位置；null 表示没有拖拽。 */
@@ -100,6 +117,9 @@
       ? `${$appState.activeFolder ? `${$appState.activeFolder} / ` : ""}${$appState.activeName}`
       : t("untitled"),
   );
+
+  /** 侧栏目录全集；显式依赖两个索引，导入/导出弹窗才能跟着目录变化更新。 */
+  const allFolders = $derived(collectFolders($appState.folderIndex, $appState.savedIndex));
 
   /** 顶栏环境下拉：第一项表示"不使用环境"。 */
   const environmentItems = $derived.by(() => {
@@ -156,8 +176,8 @@
   // 新建菜单
   // -------------------------------------------------------------------------
 
-  function openNewMenu(folder, anchor) {
-    const target = normalizeFolder(folder);
+  /** 打开一个锚定在按钮下方的菜单；再次点同一个按钮就收起。 */
+  function showMenu(anchor, items) {
     if (sideMenu?.anchor === anchor) {
       sideMenu = null;
       return;
@@ -167,13 +187,44 @@
       left: Math.max(8, Math.min(rect?.left ?? 8, window.innerWidth - 220)),
       top: (rect?.bottom ?? 0) + 4,
     };
-    sideMenu = {
-      anchor,
-      items: [
-        { label: t("newRequest"), run: () => newRequest(target) },
-        { label: target ? t("newSubfolder") : t("newFolder"), run: () => askFolderName(target) },
-      ],
-    };
+    sideMenu = { anchor, items };
+  }
+
+  /** 目录行上的「+」：只做新建，导入/导出放在侧栏顶部的那一个菜单里。 */
+  function openNewMenu(folder, anchor) {
+    const target = normalizeFolder(folder);
+    showMenu(anchor, [
+      { label: t("newRequest"), run: () => newRequest(target) },
+      { label: target ? t("newSubfolder") : t("newFolder"), run: () => askFolderName(target) },
+    ]);
+  }
+
+  /** 侧栏顶部「+」：只负责新建。 */
+  function openCreateMenu(anchor) {
+    showMenu(anchor, [
+      { label: t("newRequest"), run: () => newRequest("") },
+      { label: t("newFolder"), run: () => askFolderName("") },
+    ]);
+  }
+
+  /**
+   * 侧栏顶部「⋮」：接口的导入 / 导出。
+   *
+   * 和「+」分开，是因为"新建"和"整份导入导出"不是一类操作，混在一个菜单里
+   * 用户分不清哪个是新建、哪个是对整个侧栏生效的。
+   */
+  function openCollectionMenu(anchor) {
+    showMenu(anchor, [
+      { label: t("importCollectionTitle"), run: () => onImportClick() },
+      {
+        label: t("exportCollectionTitle"),
+        disabled: !$appState.savedIndex.length,
+        run: () => {
+          exportResult = null;
+          exportOpen = true;
+        },
+      },
+    ]);
   }
 
   function closeNewMenu() {
@@ -327,6 +378,125 @@
       confirmLabel: t("clear"),
       danger: true,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // 集合导入 / 导出
+  // -------------------------------------------------------------------------
+
+  function readFileText(file) {
+    if (typeof file.text === "function") return file.text();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(reader.error || new Error("read failed"));
+      reader.readAsText(file);
+    });
+  }
+
+  /** 把浏览器 File 列表读成 sidecar 需要的 { name, content } 结构。 */
+  async function entriesFromFiles(files) {
+    const entries = [];
+    for (const file of files) {
+      // 只读第一份：目标目录与冲突策略是单份集合的语义，多份一起导入会含糊。
+      if (entries.length) break;
+      if (!isCollectionFileName(file.name)) {
+        entries.push({ name: file.name, content: "", error: "type" });
+        continue;
+      }
+      if (Number(file.size) > COLLECTION_FILE_LIMIT) {
+        entries.push({ name: file.name, content: "", error: "size" });
+        continue;
+      }
+      try {
+        entries.push({ name: file.name, content: await readFileText(file) });
+      } catch {
+        entries.push({ name: file.name, content: "", error: "unreadable" });
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * 导入入口。
+   *
+   * announce 为 true 时（用户主动点导入/选文件）对不支持的扩展名给出提示；
+   * 拖放通道保持静默，因为同一个拖放事件也会递给 .proto 导入，不能替它报错。
+   */
+  async function importEntries(entries, { announce = false } = {}) {
+    const candidate = (Array.isArray(entries) ? entries : []).find((entry) => isCollectionFileName(entry?.name));
+    if (!candidate) {
+      if (announce) {
+        showToast(t("collectionUnsupportedFile", { name: entries?.[0]?.name || "" }), "warn");
+      }
+      return;
+    }
+    await parseCollectionFile(candidate);
+  }
+
+  async function onImportClick() {
+    if (host.canPickFiles()) {
+      try {
+        const picked = await host.pickTextFiles({ multiple: false });
+        if (picked) {
+          if (picked.length) await importEntries(picked, { announce: true });
+          return;
+        }
+      } catch {
+        // 宿主文件对话框不可用时退回 <input type="file">。
+      }
+    }
+    if (collectionFileInput) collectionFileInput.value = "";
+    collectionFileInput?.click();
+  }
+
+  async function onCollectionFileInput(event) {
+    const input = event.currentTarget;
+    const files = [...(input.files || [])];
+    input.value = "";
+    if (!files.length) return;
+    await importEntries(await entriesFromFiles(files), { announce: true });
+  }
+
+  function hasFiles(event) {
+    const types = event.dataTransfer?.types;
+    return types ? [...types].includes("Files") : false;
+  }
+
+  function onSidebarDragOver(event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    importDropActive = true;
+  }
+
+  function onSidebarDragLeave(event) {
+    if (event.currentTarget.contains(event.relatedTarget)) return;
+    importDropActive = false;
+  }
+
+  async function onSidebarDrop(event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    importDropActive = false;
+    await importEntries(await entriesFromFiles([...(event.dataTransfer?.files || [])]));
+  }
+
+  // 桌面宿主会接管系统拖放，DOM drop 收不到文件；两条通道都接上。
+  $effect(() => {
+    const off = host.onTextFileDrop(
+      (files) => {
+        void importEntries(files);
+      },
+      { maxBytes: COLLECTION_FILE_LIMIT },
+    );
+    return () => off?.();
+  });
+
+  async function onExport(options) {
+    const result = await buildCollectionExport(options);
+    // 弹窗保持打开：跳过项与警告要能被看到，用户自己决定什么时候关。
+    if (result) exportResult = result;
   }
 
   // -------------------------------------------------------------------------
@@ -485,7 +655,13 @@
   </div>
 {:else}
   <div class="app" class:is-dragging={dragState !== null} class:is-resizing-history={resizingHistory}>
-    <aside class="sidebar">
+    <aside
+      class="sidebar"
+      class:is-drop-target={importDropActive}
+      ondragover={onSidebarDragOver}
+      ondragleave={onSidebarDragLeave}
+      ondrop={onSidebarDrop}
+    >
       <div class="brand">
         <svg class="brand-icon" viewBox="0 0 48 48" fill="none" aria-hidden="true">
           <rect width="48" height="48" rx="12" fill="#2563EB" />
@@ -501,19 +677,35 @@
 
       <div class="side-head">
         <span>{t("saved")}</span>
-        <button
-          class="icon-btn"
-          type="button"
-          aria-haspopup="menu"
-          aria-expanded={Boolean(sideMenu)}
-          aria-label={t("newAction")}
-          title={t("newAction")}
-          onclick={(event) => openNewMenu("", event.currentTarget)}
-        >
-          <svg viewBox="0 0 13 13" width="13" height="13" fill="none" aria-hidden="true"
-            ><path d="M6.5 2.9v7.2M2.9 6.5h7.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg
+        <span class="side-head-actions">
+          <button
+            class="icon-btn"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={Boolean(sideMenu)}
+            aria-label={t("newAction")}
+            title={t("newAction")}
+            onclick={(event) => openCreateMenu(event.currentTarget)}
           >
-        </button>
+            <svg viewBox="0 0 13 13" width="13" height="13" fill="none" aria-hidden="true"
+              ><path d="M6.5 2.9v7.2M2.9 6.5h7.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg
+            >
+          </button>
+          <button
+            class="icon-btn"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={Boolean(sideMenu)}
+            aria-label={t("importExportAction")}
+            title={t("importExportAction")}
+            onclick={(event) => openCollectionMenu(event.currentTarget)}
+          >
+            <svg viewBox="0 0 14 14" width="14" height="14" fill="none" aria-hidden="true"
+              ><circle cx="7" cy="2.9" r="1.2" fill="currentColor" /><circle cx="7" cy="7" r="1.2" fill="currentColor"
+              /><circle cx="7" cy="11.1" r="1.2" fill="currentColor" /></svg
+            >
+          </button>
+        </span>
       </div>
       <div class="side-list" bind:this={savedListEl}>
         <SavedTree
@@ -726,18 +918,58 @@
 
 {#if sideMenu}
   <div id="side-menu" class="side-menu" role="menu" style:left={`${menuPosition.left}px`} style:top={`${menuPosition.top}px`}>
-    {#each sideMenu.items as item (item.label)}
-      <button
-        class="side-menu-item"
-        type="button"
-        role="menuitem"
-        onclick={() => {
-          closeNewMenu();
-          void item.run();
-        }}>{item.label}</button
-      >
+    {#each sideMenu.items as item, index (item.separator ? `sep-${index}` : item.label)}
+      {#if item.separator}
+        <div class="side-menu-sep" role="separator"></div>
+      {:else}
+        <button
+          class="side-menu-item"
+          type="button"
+          role="menuitem"
+          disabled={Boolean(item.disabled)}
+          onclick={() => {
+            if (item.disabled) return;
+            closeNewMenu();
+            void item.run();
+          }}
+        >
+          <span>{item.label}</span>
+          {#if item.hint}
+            <span class="side-menu-hint">{item.hint}</span>
+          {/if}
+        </button>
+      {/if}
     {/each}
   </div>
+{/if}
+
+{#if $appState.importPreview}
+  <ImportDialog
+    {t}
+    preview={$appState.importPreview}
+    folders={allFolders}
+    busy={$appState.importing}
+    onconfirm={(options) => void applyImportPlan(options)}
+    oncancel={cancelImportPreview}
+  />
+{/if}
+
+{#if exportOpen}
+  <ExportDialog
+    {t}
+    folders={allFolders}
+    savedIndex={$appState.savedIndex}
+    environments={$appState.variables.environments}
+    activeEnvironmentId={$appState.variables.activeEnvironmentId}
+    busy={$appState.exporting}
+    result={exportResult}
+    onexport={onExport}
+    onclearresult={() => (exportResult = null)}
+    onclose={() => {
+      exportOpen = false;
+      exportResult = null;
+    }}
+  />
 {/if}
 
 {#if variablesOpen}
@@ -768,6 +1000,16 @@
     onresolve={onDialogResolve}
   />
 {/if}
+
+<input
+  class="hidden-input"
+  type="file"
+  accept=".json,.yaml,.yml,application/json"
+  bind:this={collectionFileInput}
+  onchange={onCollectionFileInput}
+  aria-hidden="true"
+  tabindex="-1"
+/>
 
 {#if $toastStore}
   <div class="toast toast--{$toastStore.tone}" role="status">{$toastStore.message}</div>

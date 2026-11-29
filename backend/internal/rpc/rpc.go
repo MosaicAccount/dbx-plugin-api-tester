@@ -13,10 +13,12 @@ import (
 	"strings"
 
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
+	"github.com/jlian/dbx-plugin-api-tester/internal/collection"
 	"github.com/jlian/dbx-plugin-api-tester/internal/grpctool"
 	"github.com/jlian/dbx-plugin-api-tester/internal/httptool"
 	"github.com/jlian/dbx-plugin-api-tester/internal/inflight"
 	"github.com/jlian/dbx-plugin-api-tester/internal/uploads"
+	"github.com/jlian/dbx-plugin-api-tester/internal/values"
 )
 
 // 全部对外方法名。前端 src/lib/store.js 里 invoke 的第一个参数与之对应。
@@ -42,6 +44,11 @@ const (
 	MethodGRPCStreamWait      = "grpc/stream/wait"
 	MethodGRPCStreamHalfClose = "grpc/stream/halfClose"
 	MethodGRPCStreamClose     = "grpc/stream/close"
+
+	// 集合文件解析 / 生成：OpenAPI、Swagger 与 Postman 的 YAML/JSON 解析留在 Go，
+	// UI 只拿规范化后的导入计划做预览，再把用户确认的结果写进存储。
+	MethodCollectionParse = "collection/parse"
+	MethodCollectionBuild = "collection/build"
 )
 
 // Methods 返回已实现的方法列表，供 ping 自检与文档使用。
@@ -63,7 +70,14 @@ func Methods() []string {
 		MethodGRPCStreamWait,
 		MethodGRPCStreamHalfClose,
 		MethodGRPCStreamClose,
+		MethodCollectionParse,
+		MethodCollectionBuild,
 	}
+}
+
+// CollectionParseResult 是 collection/parse 的返回结构。
+type CollectionParseResult struct {
+	Plan *values.ImportPlan `json:"plan"`
 }
 
 // PingResult 是 api/ping 的返回结构。
@@ -313,6 +327,27 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 			return nil, err
 		}
 		return h.streams.HalfClose(request)
+
+	case MethodCollectionParse:
+		var request struct {
+			FileName string `json:"fileName"`
+			Content  string `json:"content"`
+		}
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		plan, failure := collection.Parse(request.Content, request.FileName)
+		if failure != nil {
+			return nil, failure
+		}
+		return &CollectionParseResult{Plan: plan}, nil
+
+	case MethodCollectionBuild:
+		var request values.ExportParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		return collection.Build(request)
 
 	case MethodGRPCStreamClose:
 		var request grpctool.CloseStreamParams

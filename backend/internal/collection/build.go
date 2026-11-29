@@ -1,0 +1,853 @@
+package collection
+
+import (
+	"encoding/json"
+	"net/url"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
+	"github.com/jlian/dbx-plugin-api-tester/internal/values"
+)
+
+// Build 把一批已保存请求生成集合文档。
+//
+// 语法由 params.Syntax 决定：OpenAPI / Swagger 可以输出 JSON 或 YAML，
+// Postman 集合只有 JSON 一种形态（.postman_collection.json）。
+func Build(params values.ExportParams) (*values.ExportResult, *apperr.Error) {
+	target := strings.ToLower(strings.TrimSpace(params.Target))
+	switch target {
+	case "openapi3", "swagger2", "postman":
+	default:
+		return nil, apperr.Invalid(`Unsupported export target %q; use "openapi3", "swagger2" or "postman".`, params.Target)
+	}
+	if len(params.Items) == 0 {
+		return nil, apperr.Invalid("There are no requests to export.")
+	}
+	if len(params.Items) > MaxRequests {
+		return nil, apperr.Invalid("Too many requests to export (%d); the limit is %d.", len(params.Items), MaxRequests)
+	}
+	title := collapseSpaces(params.Title)
+	if title == "" {
+		title = "API Tester export"
+	}
+
+	var result *values.ExportResult
+	var failure *apperr.Error
+	switch target {
+	case "openapi3":
+		result, failure = buildOpenAPI(params, title)
+	case "swagger2":
+		result, failure = buildSwagger2(params, title)
+	default:
+		result, failure = buildPostman(params, title)
+	}
+	if failure != nil {
+		return nil, failure
+	}
+	if len(result.Content) > MaxExportBytes {
+		return nil, apperr.Invalid(
+			"The exported document is %d bytes; the limit is %d bytes. Export fewer requests.",
+			len(result.Content),
+			MaxExportBytes,
+		)
+	}
+	return result, nil
+}
+
+
+// splitExportURL 把请求地址拆成 servers 基址与 pathname。
+//
+// 除了标准 URL，还支持 `{{baseUrl}}/users` 这种变量模板：变量能力（#7）已经就位，
+// 导出时把模板前缀当作 server 原样保留，再导入就能还原同一个地址——比直接跳过
+// 一条"明明能发"的请求更符合预期。
+// exportSyntax 只认 json / yaml；其它值一律按 json 处理。
+func exportSyntax(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "yaml") || strings.EqualFold(strings.TrimSpace(raw), "yml") {
+		return "yaml"
+	}
+	return "json"
+}
+
+func exportExtension(syntax string) string {
+	if syntax == "yaml" {
+		return "yaml"
+	}
+	return "json"
+}
+
+// encodeDocument 把文档写成指定语法；YAML 用 yaml.v3，键按字典序输出，结果稳定。
+func encodeDocument(document map[string]any, syntax string) (string, *apperr.Error) {
+	if syntax == "yaml" {
+		data, err := yaml.Marshal(document)
+		if err != nil {
+			return "", apperr.Internal("Cannot encode the document as YAML: %s", err.Error())
+		}
+		return string(data), nil
+	}
+	data, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		return "", apperr.Internal("Cannot encode the document as JSON: %s", err.Error())
+	}
+	return string(data) + "\n", nil
+}
+
+func splitExportURL(rawURL string) (string, string, bool) {
+	origin, parsed, ok := urlOrigin(rawURL)
+	if ok {
+		pathname := parsed.Path
+		if pathname == "" {
+			pathname = "/"
+		}
+		return origin, pathname, true
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(trimmed, "{{") {
+		return "", "", false
+	}
+	end := strings.Index(trimmed, "}}")
+	if end < 0 {
+		return "", "", false
+	}
+	origin = trimmed[:end+2]
+	pathname := trimmed[end+2:]
+	if index := strings.IndexByte(pathname, '?'); index >= 0 {
+		pathname = pathname[:index]
+	}
+	if pathname == "" || !strings.HasPrefix(pathname, "/") {
+		pathname = "/" + pathname
+	}
+	return origin, pathname, true
+}
+
+// normalizeExportBodyType 把前端的 bodyType 收敛成导出能表达的四种。
+func normalizeExportBodyType(bodyType string) string {
+	switch strings.ToLower(strings.TrimSpace(bodyType)) {
+	case "json":
+		return "json"
+	case "form":
+		return "form"
+	case "multipart":
+		return "multipart"
+	case "text":
+		return "text"
+	case "xml":
+		return "xml"
+	}
+	return "none"
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI 3.0 导出
+// ---------------------------------------------------------------------------
+
+// buildSwagger2 生成 Swagger 2.0 文档。
+//
+// 和 OpenAPI 3 的差别集中在三处：
+// - 没有 servers，只有 host / basePath / schemes 三段；
+// - 请求体不是 requestBody，而是 parameters 里一个 in: body 的参数；
+// - 表单字段是 in: formData 的参数，类型写在参数上。
+// 其余（tags 存目录、secret 不导出）与 OpenAPI 保持一致。
+func buildSwagger2(params values.ExportParams, title string) (*values.ExportResult, *apperr.Error) {
+	ctx := newParseContext("swagger2", title)
+	syntax := exportSyntax(params.Syntax)
+	result := &values.ExportResult{
+		Target: "swagger2",
+		// Swagger 2.0 §6.2 的约定是 swagger.json；YAML 形态同理。
+		FileName: "swagger." + exportExtension(syntax),
+	}
+	paths := map[string]any{}
+	methods := openAPIPathMethods()
+	host, scheme, templated := "", "", ""
+	for _, item := range params.Items {
+		if item.Protocol != "http" || item.HTTP == nil {
+			ctx.skip("skippedProtocol", item.Name, item.Protocol)
+			continue
+		}
+		method := strings.ToLower(strings.TrimSpace(item.HTTP.Method))
+		if !methods[method] {
+			ctx.skip("unsupportedMethod", item.Name, item.HTTP.Method)
+			continue
+		}
+		origin, pathname, ok := splitExportURL(item.HTTP.URL)
+		if !ok {
+			ctx.skip("invalidUrl", item.Name, item.HTTP.URL)
+			continue
+		}
+		switch {
+		case strings.HasPrefix(origin, "{{"):
+			// Swagger 2 装不下变量形式的基础地址，用扩展字段保住它，导入时再还原。
+			if templated == "" {
+				templated = origin
+			}
+		case host == "":
+			if parsed, err := url.Parse(origin); err == nil && parsed.Host != "" {
+				host, scheme = parsed.Host, strings.ToLower(parsed.Scheme)
+			}
+		case host != "" && origin != scheme+"://"+host:
+			ctx.warn("duplicateServer", origin, item.Name)
+		}
+		entry := asMap(paths[pathname])
+		if entry == nil {
+			entry = map[string]any{}
+			paths[pathname] = entry
+		}
+		if _, exists := entry[method]; exists {
+			ctx.warn("duplicateOperation", pathname, item.Name)
+		}
+		entry[method] = buildSwagger2Operation(ctx, item, pathname)
+		result.Exported++
+	}
+
+	document := map[string]any{
+		"swagger": "2.0",
+		"info":    map[string]any{"title": title, "version": "1.0.0"},
+		"paths":   paths,
+	}
+	if host != "" {
+		document["host"] = host
+		if scheme != "" {
+			document["schemes"] = []any{scheme}
+		}
+	} else if templated != "" {
+		document["x-dbx-server"] = templated
+	}
+	if variables := openapiExportVariables(params.Variables); len(variables) > 0 {
+		document["x-dbx-variables"] = variables
+	}
+	content, encodeFailure := encodeDocument(document, syntax)
+	if encodeFailure != nil {
+		return nil, encodeFailure
+	}
+	result.Content = content
+	result.Skipped = ctx.plan.Skipped
+	result.Warnings = ctx.plan.Warnings
+	return result, nil
+}
+
+func buildSwagger2Operation(ctx *parseContext, item values.ExportItem, where string) map[string]any {
+	http := item.HTTP
+	operation := map[string]any{
+		"summary":   operationSummary(item),
+		"responses": map[string]any{"200": map[string]any{"description": "OK"}},
+	}
+	if folder := normalizeFolder(item.Folder); folder != "" {
+		operation["tags"] = []any{folder}
+	}
+
+	_, inlineQuery := splitQueryRows(http.URL)
+	queryRows := make([]values.KeyValue, 0, len(inlineQuery)+len(http.Params))
+	for _, row := range inlineQuery {
+		queryRows = appendUniqueRow(queryRows, row)
+	}
+	for _, row := range http.Params {
+		name := strings.TrimSpace(row.Name)
+		if name == "" {
+			continue
+		}
+		queryRows = appendUniqueRow(queryRows, values.KeyValue{Name: name, Value: row.Value})
+	}
+
+	parameters := make([]any, 0, len(queryRows)+len(http.Headers))
+	for _, row := range queryRows {
+		parameters = append(parameters, swagger2ValueParam("query", row))
+	}
+	for _, row := range http.Headers {
+		name := strings.TrimSpace(row.Name)
+		if name == "" || strings.EqualFold(name, "content-type") {
+			continue
+		}
+		parameters = append(parameters, swagger2ValueParam("header", values.KeyValue{Name: name, Value: row.Value}))
+	}
+
+	bodyType := normalizeExportBodyType(http.BodyType)
+	consumes := ""
+	switch bodyType {
+	case "json":
+		raw := strings.TrimSpace(http.BodyText)
+		if raw != "" {
+			var example any
+			if err := json.Unmarshal([]byte(raw), &example); err != nil {
+				ctx.warn("invalidJsonBody", item.Name, where)
+				example = raw
+			}
+			parameters = append(parameters, map[string]any{
+				"name":     "body",
+				"in":       "body",
+				"required": true,
+				"schema":   schemaForValue(example, 0),
+			})
+			consumes = "application/json"
+		}
+	case "text", "xml":
+		if strings.TrimSpace(http.BodyText) != "" {
+			contentType := "text/plain"
+			if bodyType == "xml" {
+				contentType = "application/xml"
+			}
+			parameters = append(parameters, map[string]any{
+				"name":     "body",
+				"in":       "body",
+				"required": true,
+				"schema":   map[string]any{"type": "string"},
+			})
+			consumes = contentType
+		}
+	case "form", "multipart":
+		consumes = "application/x-www-form-urlencoded"
+		if bodyType == "multipart" {
+			consumes = "multipart/form-data"
+		}
+		for _, row := range http.FormRows {
+			if strings.EqualFold(row.Kind, "file") {
+				ctx.warn("multipartFilesDropped", item.Name, row.Name)
+				continue
+			}
+			name := strings.TrimSpace(row.Name)
+			if name == "" {
+				continue
+			}
+			parameters = append(parameters, map[string]any{
+				"name":     name,
+				"in":       "formData",
+				"required": false,
+				"type":     "string",
+				"default":  row.Value,
+			})
+		}
+	}
+
+	if len(parameters) > 0 {
+		operation["parameters"] = parameters
+	}
+	if consumes != "" {
+		operation["consumes"] = []any{consumes}
+	}
+	return operation
+}
+
+// swagger2ValueParam 生成 query / header 参数：Swagger 2 把类型写在参数上，
+// 没有值的表达式，示例值用 default 传递（导入时会读回成参数值）。
+func swagger2ValueParam(in string, row values.KeyValue) map[string]any {
+	param := map[string]any{
+		"name":     row.Name,
+		"in":       in,
+		"required": false,
+		"type":     "string",
+	}
+	if row.Value != "" {
+		param["default"] = row.Value
+	}
+	return param
+}
+
+func buildOpenAPI(params values.ExportParams, title string) (*values.ExportResult, *apperr.Error) {
+	ctx := newParseContext("openapi3", title)
+	syntax := exportSyntax(params.Syntax)
+	result := &values.ExportResult{
+		Target: "openapi3",
+		// OAS 3.0/3.1 §4.3：根文档建议就叫 openapi.json / openapi.yaml。
+		FileName: "openapi." + exportExtension(syntax),
+	}
+	servers := make([]string, 0, 2)
+	seenServers := map[string]bool{}
+	paths := map[string]any{}
+	methods := openAPIPathMethods()
+
+	for _, item := range params.Items {
+		if item.Protocol != "http" || item.HTTP == nil {
+			ctx.skip("skippedProtocol", item.Name, item.Protocol)
+			continue
+		}
+		method := strings.ToLower(strings.TrimSpace(item.HTTP.Method))
+		if !methods[method] {
+			ctx.skip("unsupportedMethod", item.Name, item.HTTP.Method)
+			continue
+		}
+		origin, pathname, ok := splitExportURL(item.HTTP.URL)
+		if !ok {
+			ctx.skip("invalidUrl", item.Name, item.HTTP.URL)
+			continue
+		}
+		if !seenServers[origin] {
+			seenServers[origin] = true
+			servers = append(servers, origin)
+		}
+		entry := asMap(paths[pathname])
+		if entry == nil {
+			entry = map[string]any{}
+			paths[pathname] = entry
+		}
+		if _, exists := entry[method]; exists {
+			ctx.warn("duplicateOperation", pathname, item.Name)
+		}
+		entry[method] = buildOpenAPIOperation(ctx, item, pathname)
+		result.Exported++
+	}
+
+	document := map[string]any{
+		"openapi": "3.0.3",
+		"info":    map[string]any{"title": title, "version": "1.0.0"},
+		"paths":   paths,
+	}
+	if len(servers) > 0 {
+		list := make([]any, 0, len(servers))
+		for _, server := range servers {
+			list = append(list, map[string]any{"url": server})
+		}
+		document["servers"] = list
+	}
+	// OpenAPI 没有"集合变量"这个概念，环境只能挂到扩展字段里；
+	// 用 x- 前缀不违反规范，其它工具导入时会忽略。
+	if variables := openapiExportVariables(params.Variables); len(variables) > 0 {
+		document["x-dbx-variables"] = variables
+	}
+	content, encodeFailure := encodeDocument(document, syntax)
+	if encodeFailure != nil {
+		return nil, encodeFailure
+	}
+	result.Content = content
+	result.Skipped = ctx.plan.Skipped
+	result.Warnings = ctx.plan.Warnings
+	return result, nil
+}
+
+func buildOpenAPIOperation(ctx *parseContext, item values.ExportItem, pathname string) map[string]any {
+	http := item.HTTP
+	operation := map[string]any{
+		"summary":   operationSummary(item),
+		"responses": map[string]any{"200": map[string]any{"description": "OK"}},
+	}
+	if folder := normalizeFolder(item.Folder); folder != "" {
+		// 用 tag 保存目录归属：导入时把 tags[0] 还原成目录，导出再导入不会丢层级。
+		operation["tags"] = []any{folder}
+	}
+
+	// URL 里的内联查询串也是请求的一部分：先拆成参数行，再和 params 去重合并，
+	// 导出到 OpenAPI 的 parameters 才不会漏掉 `?page=2` 这类写法。
+	_, inlineQuery := splitQueryRows(http.URL)
+	queryRows := make([]values.KeyValue, 0, len(inlineQuery)+len(http.Params))
+	for _, row := range inlineQuery {
+		queryRows = appendUniqueRow(queryRows, row)
+	}
+	for _, row := range http.Params {
+		name := strings.TrimSpace(row.Name)
+		if name == "" {
+			continue
+		}
+		queryRows = appendUniqueRow(queryRows, values.KeyValue{Name: name, Value: row.Value})
+	}
+	parameters := make([]any, 0, len(queryRows)+len(http.Headers))
+	for _, row := range queryRows {
+		parameters = append(parameters, map[string]any{
+			"name":     row.Name,
+			"in":       "query",
+			"required": false,
+			"schema":   map[string]any{"type": "string"},
+			"example":  row.Value,
+		})
+	}
+	for _, row := range http.Headers {
+		name := strings.TrimSpace(row.Name)
+		// Content-Type 由 requestBody 的 media type 表达，重复写出会互相矛盾。
+		if name == "" || strings.EqualFold(name, "content-type") {
+			continue
+		}
+		parameters = append(parameters, map[string]any{
+			"name":     name,
+			"in":       "header",
+			"required": false,
+			"schema":   map[string]any{"type": "string"},
+			"example":  row.Value,
+		})
+	}
+	if len(parameters) > 0 {
+		operation["parameters"] = parameters
+	}
+
+	if body := buildOpenAPIRequestBody(ctx, item, pathname); body != nil {
+		operation["requestBody"] = body
+	}
+	return operation
+}
+
+func operationSummary(item values.ExportItem) string {
+	name := collapseSpaces(item.Name)
+	if name != "" {
+		return truncateRunes(name, 120)
+	}
+	return requestDisplayName("", "", item.HTTP.Method, item.HTTP.URL)
+}
+
+func buildOpenAPIRequestBody(ctx *parseContext, item values.ExportItem, where string) map[string]any {
+	http := item.HTTP
+	switch normalizeExportBodyType(http.BodyType) {
+	case "json":
+		raw := strings.TrimSpace(http.BodyText)
+		if raw == "" {
+			return nil
+		}
+		var example any
+		if err := json.Unmarshal([]byte(raw), &example); err != nil {
+			// 正文不是合法 JSON 时仍然导出：把它当作字符串示例，并在结果里说明，
+			// 用户据此知道再导入回的正文会变成字符串而不是对象。
+			ctx.warn("invalidJsonBody", item.Name, where)
+			example = raw
+		}
+		media := map[string]any{
+			"schema":  schemaForValue(example, 0),
+			"example": example,
+		}
+		return requestBodyWith("application/json", media)
+	case "form", "multipart":
+		mediaType := "application/x-www-form-urlencoded"
+		if normalizeExportBodyType(http.BodyType) == "multipart" {
+			mediaType = "multipart/form-data"
+		}
+		properties := map[string]any{}
+		for _, row := range http.FormRows {
+			if strings.EqualFold(row.Kind, "file") {
+				ctx.warn("multipartFilesDropped", item.Name, row.Name)
+				continue
+			}
+			name := strings.TrimSpace(row.Name)
+			if name == "" {
+				continue
+			}
+			properties[name] = map[string]any{"type": "string", "example": row.Value}
+		}
+		if len(properties) == 0 {
+			return nil
+		}
+		return requestBodyWith(mediaType, map[string]any{
+			"schema": map[string]any{"type": "object", "properties": properties},
+		})
+	case "text":
+		if strings.TrimSpace(http.BodyText) == "" {
+			return nil
+		}
+		return requestBodyWith("text/plain", map[string]any{
+			"schema":  map[string]any{"type": "string"},
+			"example": http.BodyText,
+		})
+	case "xml":
+		if strings.TrimSpace(http.BodyText) == "" {
+			return nil
+		}
+		return requestBodyWith("application/xml", map[string]any{
+			"schema":  map[string]any{"type": "string"},
+			"example": http.BodyText,
+		})
+	}
+	return nil
+}
+
+func requestBodyWith(mediaType string, media map[string]any) map[string]any {
+	return map[string]any{
+		"content": map[string]any{mediaType: media},
+	}
+}
+
+// schemaForValue 从 JSON 值反推一个最小 schema。
+//
+// 导入时优先用 media.example，所以这里不追求覆盖所有复杂类型；它只是让导出的
+// 文档在 Swagger UI 等工具里看起来完整一些。
+func schemaForValue(value any, depth int) map[string]any {
+	if depth > 6 {
+		return map[string]any{}
+	}
+	switch typed := value.(type) {
+	case nil:
+		return map[string]any{}
+	case string:
+		return map[string]any{"type": "string"}
+	case bool:
+		return map[string]any{"type": "boolean"}
+	case float64, int, int64:
+		return map[string]any{"type": "number"}
+	case []any:
+		item := map[string]any{}
+		if len(typed) > 0 {
+			item = schemaForValue(typed[0], depth+1)
+		}
+		return map[string]any{"type": "array", "items": item}
+	case map[string]any:
+		properties := make(map[string]any, len(typed))
+		for index, name := range sortedKeys(typed) {
+			if index >= maxSampleProps {
+				break
+			}
+			properties[name] = schemaForValue(typed[name], depth+1)
+		}
+		return map[string]any{"type": "object", "properties": properties}
+	}
+	return map[string]any{}
+}
+
+// ---------------------------------------------------------------------------
+// Postman v2.1 导出
+// ---------------------------------------------------------------------------
+
+// postmanFolder 是导出时的目录树节点；path 只作为内部 key，不写进文档。
+type postmanFolder struct {
+	name     string
+	order    []string
+	children map[string]*postmanFolder
+	items    []any
+}
+
+func newPostmanFolder(name string) *postmanFolder {
+	return &postmanFolder{name: name, children: map[string]*postmanFolder{}}
+}
+
+// ensure 按 "a/b/c" 创建（或复用）目录节点，返回最深层节点。
+func (f *postmanFolder) ensure(folder string, ctx *parseContext) (*postmanFolder, bool) {
+	node := f
+	path := ""
+	for _, segment := range strings.Split(folder, "/") {
+		path = joinFolder(path, segment)
+		if folderDepth(path) > MaxFolderDepth {
+			ctx.skip("tooDeep", folder, segment)
+			return nil, false
+		}
+		child, ok := node.children[path]
+		if !ok {
+			child = newPostmanFolder(segment)
+			node.children[path] = child
+			node.order = append(node.order, path)
+		}
+		node = child
+	}
+	return node, true
+}
+
+// toJSON 输出 Postman 的 item 数组：目录在前，请求在后，两层都保持稳定顺序。
+func (f *postmanFolder) toJSON() []any {
+	items := make([]any, 0, len(f.order)+len(f.items))
+	for _, path := range f.order {
+		child := f.children[path]
+		items = append(items, map[string]any{"name": child.name, "item": child.toJSON()})
+	}
+	items = append(items, f.items...)
+	return items
+}
+
+func buildPostman(params values.ExportParams, title string) (*values.ExportResult, *apperr.Error) {
+	ctx := newParseContext("postman", title)
+	result := &values.ExportResult{
+		Target: "postman",
+		// Postman 导出约定：<name>.postman_collection.json，导入时一眼能认出是集合。
+		FileName: safeFileName(title, "api") + ".postman_collection.json",
+	}
+	root := newPostmanFolder("")
+	for _, item := range params.Items {
+		if item.Protocol != "http" || item.HTTP == nil {
+			ctx.skip("skippedProtocol", item.Name, item.Protocol)
+			continue
+		}
+		folder, ok := root.ensure(normalizeFolder(item.Folder), ctx)
+		if !ok {
+			continue
+		}
+		if entry, ok := buildPostmanItem(ctx, item); ok {
+			folder.items = append(folder.items, entry)
+			result.Exported++
+		}
+	}
+
+	info := map[string]any{
+		"name":   title,
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+	}
+	document := map[string]any{
+		"info": info,
+		"item": root.toJSON(),
+	}
+	if variables := postmanExportVariables(params.Variables); len(variables) > 0 {
+		document["variable"] = variables
+	}
+	data, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		return nil, apperr.Internal("Cannot encode the Postman collection: %s", err.Error())
+	}
+	result.Content = string(data) + "\n"
+	result.Skipped = ctx.plan.Skipped
+	result.Warnings = ctx.plan.Warnings
+	return result, nil
+}
+
+func buildPostmanItem(ctx *parseContext, item values.ExportItem) (map[string]any, bool) {
+	http := item.HTTP
+	rawURL := strings.TrimSpace(http.URL)
+	if rawURL == "" {
+		ctx.skip("invalidUrl", item.Name, "")
+		return nil, false
+	}
+
+	// raw 与 query 描述同一段地址：先把 URL 里已有的查询串解析成参数行，再和
+	// params 合并去重，最后统一写回 raw + 结构化 query。这样导出再导入不会
+	// 出现 `?page=2&page=2`，Postman 里也能看到参数表。
+	base, queryRows := splitQueryRows(rawURL)
+	for _, row := range http.Params {
+		name := strings.TrimSpace(row.Name)
+		if name == "" {
+			continue
+		}
+		queryRows = appendUniqueRow(queryRows, values.KeyValue{Name: name, Value: row.Value})
+	}
+	raw := base
+	query := make([]any, 0, len(queryRows))
+	for index, row := range queryRows {
+		separator := "&"
+		if index == 0 {
+			separator = "?"
+		}
+		raw += separator + url.QueryEscape(row.Name) + "=" + url.QueryEscape(row.Value)
+		query = append(query, map[string]any{"key": row.Name, "value": row.Value})
+	}
+	urlValue := map[string]any{"raw": raw}
+	if len(query) > 0 {
+		urlValue["query"] = query
+	}
+
+	headers := make([]any, 0, len(http.Headers))
+	for _, row := range http.Headers {
+		name := strings.TrimSpace(row.Name)
+		if name == "" {
+			continue
+		}
+		headers = append(headers, map[string]any{"key": name, "value": row.Value, "type": "text"})
+	}
+
+	request := map[string]any{
+		"method": strings.ToUpper(strings.TrimSpace(http.Method)),
+		"url":    urlValue,
+	}
+	if len(headers) > 0 {
+		request["header"] = headers
+	}
+	if body, ok := buildPostmanBody(ctx, item); ok {
+		request["body"] = body
+	}
+
+	name := collapseSpaces(item.Name)
+	if name == "" {
+		name = requestDisplayName("", "", http.Method, http.URL)
+	}
+	return map[string]any{"name": truncateRunes(name, 120), "request": request}, true
+}
+
+func buildPostmanBody(ctx *parseContext, item values.ExportItem) (map[string]any, bool) {
+	http := item.HTTP
+	switch normalizeExportBodyType(http.BodyType) {
+	case "json":
+		return rawPostmanBody(http.BodyText, "json")
+	case "text":
+		return rawPostmanBody(http.BodyText, "text")
+	case "xml":
+		return rawPostmanBody(http.BodyText, "xml")
+	case "form", "multipart":
+		rows := make([]any, 0, len(http.FormRows))
+		for _, row := range http.FormRows {
+			if strings.EqualFold(row.Kind, "file") {
+				ctx.warn("multipartFilesDropped", item.Name, row.Name)
+				continue
+			}
+			name := strings.TrimSpace(row.Name)
+			if name == "" {
+				continue
+			}
+			rows = append(rows, map[string]any{"key": name, "value": row.Value, "type": "text"})
+		}
+		if len(rows) == 0 {
+			return nil, false
+		}
+		return map[string]any{"mode": "urlencoded", "urlencoded": rows}, true
+	}
+	return nil, false
+}
+
+func rawPostmanBody(text, language string) (map[string]any, bool) {
+	if strings.TrimSpace(text) == "" {
+		return nil, false
+	}
+	return map[string]any{
+		"mode": "raw",
+		"raw":  text,
+		"options": map[string]any{
+			"raw": map[string]any{"language": language},
+		},
+	}, true
+}
+
+// splitQueryRows 把 URL 里已有的查询串拆成参数行，返回去掉查询串的基址。
+//
+// 导出的 Postman 请求统一用"基址 + 参数行"表达，和导入侧的分拆规则对称。
+func splitQueryRows(rawURL string) (string, []values.KeyValue) {
+	index := strings.IndexByte(rawURL, '?')
+	if index < 0 {
+		return rawURL, nil
+	}
+	base := rawURL[:index]
+	query := rawURL[index+1:]
+	if hash := strings.IndexByte(query, '#'); hash >= 0 {
+		query = query[:hash]
+	}
+	rows := make([]values.KeyValue, 0, 4)
+	for _, pair := range strings.Split(query, "&") {
+		if pair == "" {
+			continue
+		}
+		name, value, _ := strings.Cut(pair, "=")
+		decodedName, nameErr := url.QueryUnescape(name)
+		if nameErr != nil {
+			decodedName = name
+		}
+		decodedValue, valueErr := url.QueryUnescape(value)
+		if valueErr != nil {
+			decodedValue = value
+		}
+		if strings.TrimSpace(decodedName) == "" {
+			continue
+		}
+		rows = append(rows, values.KeyValue{Name: decodedName, Value: decodedValue})
+	}
+	return base, rows
+}
+
+// appendUniqueRow 去重同名同值的参数，避免 URL 与 params 各写一遍时导出两份。
+func appendUniqueRow(rows []values.KeyValue, row values.KeyValue) []values.KeyValue {
+	for _, existing := range rows {
+		if existing.Name == row.Name && existing.Value == row.Value {
+			return rows
+		}
+	}
+	return append(rows, row)
+}
+
+// openapiExportVariables 把环境变量挂到扩展字段上，secret 永远不导出。
+func openapiExportVariables(variables []values.ExportVariable) map[string]any {
+	out := map[string]any{}
+	for _, variable := range variables {
+		name := strings.TrimSpace(variable.Name)
+		if name == "" || variable.Secret {
+			continue
+		}
+		out[name] = variable.Value
+	}
+	return out
+}
+
+// postmanExportVariables 生成集合级变量；secret 永远不导出。
+func postmanExportVariables(variables []values.ExportVariable) []any {
+	out := make([]any, 0, len(variables))
+	for _, variable := range variables {
+		name := strings.TrimSpace(variable.Name)
+		if name == "" || variable.Secret {
+			continue
+		}
+		out = append(out, map[string]any{"key": name, "value": variable.Value, "type": "default"})
+	}
+	return out
+}

@@ -19,6 +19,7 @@
     formatBytes,
     protoDependents,
     protoImportGaps,
+    isCollectionFileName,
   } from "../lib/model.js";
   import {
     addGrpcProtoFiles,
@@ -260,7 +261,12 @@
 
   // 桌面宿主会接管系统拖放，DOM drop 收不到文件；两条通道都接上。
   $effect(() => {
-    const off = host.onProtoFileDrop((files) => applyProtoFiles(files), { maxBytes: PROTO_FILE_LIMIT });
+    // 同一个拖放事件也会递给侧栏的集合导入：把集合文件过滤掉，避免把 .json
+    // 当 .proto 编译后再报一条无关的错。
+    const off = host.onProtoFileDrop(
+      (files) => applyProtoFiles(files.filter((file) => !isCollectionFileName(file.name))),
+      { maxBytes: PROTO_FILE_LIMIT },
+    );
     return () => off?.();
   });
 

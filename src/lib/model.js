@@ -14,6 +14,23 @@ export const BRIDGE_BODY_LIMIT = 1800000;
 export const NEW_FOLDER = "__new__";
 
 /**
+ * 集合导入 / 导出的限制，必须与 sidecar 的 internal/collection 保持一致。
+ *
+ * 前端提前检查文件大小只是为了不在超大文件上白花一次读取与解析；
+ * 条数与层级的硬判定仍在后端，两处数值要一起改。
+ */
+export const COLLECTION_FILE_LIMIT = 2 * 1024 * 1024;
+export const COLLECTION_REQUEST_LIMIT = 1000;
+export const COLLECTION_FOLDER_DEPTH_LIMIT = 16;
+/**
+ * 一次导入允许写进宿主存储的总字节数。
+ *
+ * 宿主存储整库约 1 MiB，历史记录与已有请求都在里面；导入是批量写入，
+ * 不在写之前收敛总量的话，最后几条会以"保存失败"的形式零散地暴露出来。
+ */
+export const IMPORT_TOTAL_LIMIT = 600 * 1024;
+
+/**
  * 导入 proto 文件的限制。
  *
  * 文件内容会随请求快照一起写进宿主存储（单值上限 256 KiB），所以前端比后端更早
@@ -1124,6 +1141,51 @@ export function truncate(text, limit) {
   return value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
 }
 
+/** 支持导入的集合文件扩展名（JSON / YAML）。 */
+export function isCollectionFileName(name) {
+  return /\.(json|ya?ml)$/i.test(String(name || "").trim());
+}
+
+/**
+ * 警告 / 跳过原因到文案键的映射。
+ *
+ * 后端只返回稳定的 code 与定位信息，文案在前端翻译；新增 code 时这里和
+ * internal/collection 里的常量要同步。
+ */
+export const COLLECTION_NOTICE_KEYS = {
+  externalRef: "noticeExternalRef",
+  circularRef: "noticeCircularRef",
+  missingRef: "noticeMissingRef",
+  missingServer: "noticeMissingServer",
+  authPlaceholder: "noticeAuthPlaceholder",
+  unsupportedAuth: "noticeUnsupportedAuth",
+  unsupportedBody: "noticeUnsupportedBody",
+  unsupportedHeaders: "noticeUnsupportedHeaders",
+  multipartDegraded: "noticeMultipartDegraded",
+  multipartFilesDropped: "noticeMultipartFilesDropped",
+  folderVariablesIgnored: "noticeFolderVariablesIgnored",
+  missingCollectionVariable: "noticeMissingCollectionVariable",
+  skippedProtocol: "noticeSkippedProtocol",
+  unsupportedMethod: "noticeUnsupportedMethod",
+  invalidUrl: "noticeInvalidUrl",
+  duplicateOperation: "noticeDuplicateOperation",
+  duplicateServer: "noticeDuplicateServer",
+  invalidJsonBody: "noticeInvalidJsonBody",
+  tooDeep: "noticeTooDeep",
+};
+
+/** 集合格式到文案键的映射，供预览面板显示本地化名称。 */
+export const COLLECTION_FORMAT_KEYS = {
+  openapi3: "formatOpenAPI",
+  swagger2: "formatSwagger",
+  postman: "formatPostman",
+};
+
+/** 取一条提示的文案键；未知 code 回退到通用条目，至少不显示裸英文 code。 */
+export function collectionNoticeKey(code) {
+  return COLLECTION_NOTICE_KEYS[code] || "noticeOther";
+}
+
 /** 把任意名称收敛成安全文件名：去掉路径分隔符、控制字符与首部点号。 */
 export function safeFileName(value, fallback = "export") {
   const name = String(value || "")
@@ -1434,6 +1496,22 @@ export function protocolTone(protocol) {
 export function methodTone(method) {
   const value = String(method || "").trim().toUpperCase();
   return HTTP_METHODS.includes(value) ? value.toLowerCase() : "other";
+}
+
+/**
+ * 名称里已经带了动词时把它去掉，避免"标签 + 名称"重复成 `GET GET /download`。
+ *
+ * 只有前缀和实际方法一致才去（名称写成 GET 但方法是 POST 时不动，否则会误导）；
+ * 去掉后为空也保留原文，不动用户起的名字。
+ */
+export function stripMethodPrefix(name, method) {
+  const text = String(name || "").trim();
+  const verb = String(method || "").trim();
+  if (!verb) return text;
+  const prefix = `${verb} `;
+  if (!text.toLowerCase().startsWith(prefix.toLowerCase())) return text;
+  const rest = text.slice(prefix.length).trim();
+  return rest || text;
 }
 
 /**
