@@ -706,6 +706,18 @@ func StatusInfoFromError(err error) StatusInfo {
 	}
 }
 
+// tlsFailure 判断错误信息是否指向证书 / TLS 握手失败。
+//
+// gRPC 把这些原因包在 Unavailable 状态里，只看状态码会被归成"连接失败"，
+// 排错提示就会把用户引向地址和端口，而不是证书。
+func tlsFailure(message string) bool {
+	lowered := strings.ToLower(message)
+	return strings.Contains(lowered, "x509") ||
+		strings.Contains(lowered, "certificate") ||
+		strings.Contains(lowered, "tls") ||
+		strings.Contains(lowered, "handshake")
+}
+
 func grpcReflectionError(err error) *apperr.Error {
 	kind := "reflection"
 	message := err.Error()
@@ -727,11 +739,19 @@ func grpcReflectionError(err error) *apperr.Error {
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		kind = "timeout"
 	}
+	// 连接失败里再细分证书问题：功能上都是拒绝连接，但提示完全不同。
+	if kind == "connection" && tlsFailure(message) {
+		kind = string(apperr.KindTLS)
+	}
 	return apperr.Upstream(apperr.Kind(kind), "gRPC request failed: %s", message)
 }
 
 func grpcConnectionError(err error) *apperr.Error {
-	return apperr.Upstream(apperr.KindConnection, "Cannot create the gRPC client: %s", err.Error())
+	kind := apperr.KindConnection
+	if tlsFailure(err.Error()) {
+		kind = apperr.KindTLS
+	}
+	return apperr.Upstream(kind, "Cannot create the gRPC client: %s", err.Error())
 }
 
 func withReflectionFallback[T any](

@@ -825,7 +825,11 @@ func streamConnectError(err error) *apperr.Error {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return apperr.Upstream(apperr.KindTimeout, "Connecting to the gRPC server timed out")
 	}
-	return apperr.Upstream(apperr.KindConnection, "Cannot connect to the gRPC server: %s", err)
+	kind := apperr.KindConnection
+	if tlsFailure(err.Error()) {
+		kind = apperr.KindTLS
+	}
+	return apperr.Upstream(kind, "Cannot connect to the gRPC server: %s", err)
 }
 
 func grpcSessionError(err error) *apperr.Error {
@@ -850,6 +854,9 @@ func grpcSessionError(err error) *apperr.Error {
 		}
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		kind = apperr.KindTimeout
+	}
+	if kind == apperr.KindConnection && tlsFailure(message) {
+		kind = apperr.KindTLS
 	}
 	return apperr.Upstream(kind, "gRPC stream failed: %s", message)
 }
