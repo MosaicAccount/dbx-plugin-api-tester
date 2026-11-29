@@ -3,6 +3,7 @@ package collection
 import (
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -56,7 +57,6 @@ func Build(params values.ExportParams) (*values.ExportResult, *apperr.Error) {
 	return result, nil
 }
 
-
 // splitExportURL 把请求地址拆成 servers 基址与 pathname。
 //
 // 除了标准 URL，还支持 `{{baseUrl}}/users` 这种变量模板：变量能力（#7）已经就位，
@@ -94,31 +94,98 @@ func encodeDocument(document map[string]any, syntax string) (string, *apperr.Err
 }
 
 func splitExportURL(rawURL string) (string, string, bool) {
-	origin, parsed, ok := urlOrigin(rawURL)
-	if ok {
-		pathname := parsed.Path
+	if origin, parsed, ok := urlOrigin(rawURL); ok {
+		// EscapedPath 保留 `%2F`、`%3F`、`%23` 等转义：用 Path 会把它们解码成
+		// `/`、`?`、`#`，请求路径的结构就变了。
+		pathname := parsed.EscapedPath()
+		// 路径模板 `{id}` 会被 EscapedPath 转义成 `%7Bid%7D`，但 OpenAPI 的
+		// 路径参数语法要的就是花括号本身，这里只还原模板里的那一对。
+		if pathParameterPattern.MatchString(parsed.Path) {
+			pathname = pathTemplateBraceRestorer.Replace(pathname)
+		}
 		if pathname == "" {
 			pathname = "/"
 		}
 		return origin, pathname, true
 	}
-	trimmed := strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(trimmed, "{{") {
+	return splitTemplatedURL(strings.TrimSpace(rawURL))
+}
+
+// splitTemplatedURL 处理带 `{{name}}` 模板的地址。
+//
+// `url.Parse` 不接受 host 里的 `{`，所以模板地址必须自己拆。三种形态都要认：
+//   - `{{baseUrl}}/users`：整个变量就是 server 基址；
+//   - `https://{{host}}/x`、`http://{{host}}:{{port}}/x`：含模板的 authority 整体作为基址；
+//   - `{{scheme}}://{{host}}/x`：scheme 也是模板，按第一个 `}}` 切分会把它切坏。
+func splitTemplatedURL(raw string) (string, string, bool) {
+	if token, after, ok := leadingTemplate(raw); ok && !strings.HasPrefix(after, "://") {
+		pathname, ok := trimURLPath(after)
+		if !ok {
+			return "", "", false
+		}
+		return token, pathname, true
+	}
+
+	prefix, rest := "", raw
+	lowered := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(lowered, "https://"):
+		prefix, rest = raw[:8], raw[8:]
+	case strings.HasPrefix(lowered, "http://"):
+		prefix, rest = raw[:7], raw[7:]
+	default:
+		token, after, ok := leadingTemplate(raw)
+		if !ok || !strings.HasPrefix(after, "://") {
+			return "", "", false
+		}
+		prefix, rest = token+"://", after[3:]
+	}
+
+	authority := rest
+	remainder := ""
+	if index := strings.IndexAny(rest, "/?#"); index >= 0 {
+		authority, remainder = rest[:index], rest[index:]
+	}
+	authority = strings.TrimSpace(authority)
+	// 没有模板的地址走到这里说明 url.Parse 也不认，交给调用方报 invalidUrl。
+	if authority == "" || !strings.Contains(authority, "{{") {
 		return "", "", false
 	}
-	end := strings.Index(trimmed, "}}")
+	pathname, ok := trimURLPath(remainder)
+	if !ok {
+		return "", "", false
+	}
+	return prefix + authority, pathname, true
+}
+
+// leadingTemplate 取出开头的 `{{name}}` 与它后面的剩余部分。
+func leadingTemplate(raw string) (string, string, bool) {
+	if !strings.HasPrefix(raw, "{{") {
+		return "", "", false
+	}
+	end := strings.Index(raw, "}}")
 	if end < 0 {
 		return "", "", false
 	}
-	origin = trimmed[:end+2]
-	pathname := trimmed[end+2:]
-	if index := strings.IndexByte(pathname, '?'); index >= 0 {
-		pathname = pathname[:index]
+	return raw[:end+2], raw[end+2:], true
+}
+
+// trimURLPath 去掉查询串与锚点，返回以 `/` 开头的路径；非路径开头时判为非法。
+func trimURLPath(value string) (string, bool) {
+	pathname := value
+	if hash := strings.IndexByte(pathname, '#'); hash >= 0 {
+		pathname = pathname[:hash]
 	}
-	if pathname == "" || !strings.HasPrefix(pathname, "/") {
-		pathname = "/" + pathname
+	if query := strings.IndexByte(pathname, '?'); query >= 0 {
+		pathname = pathname[:query]
 	}
-	return origin, pathname, true
+	if pathname == "" {
+		return "/", true
+	}
+	if !strings.HasPrefix(pathname, "/") {
+		return "", false
+	}
+	return pathname, true
 }
 
 // normalizeExportBodyType 把前端的 bodyType 收敛成导出能表达的四种。
@@ -136,6 +203,59 @@ func normalizeExportBodyType(bodyType string) string {
 		return "xml"
 	}
 	return "none"
+}
+
+// pathParameterPattern 匹配路径模板里的 `{name}`。
+var pathParameterPattern = regexp.MustCompile(`\{([^{}]+)\}`)
+
+// pathTemplateBraceRestorer 把 EscapedPath 转义掉的花括号还原（大小写两种写法）。
+var pathTemplateBraceRestorer = strings.NewReplacer(
+	"%7B", "{", "%7b", "{", "%7D", "}", "%7d", "}",
+)
+
+// pathParameterNames 按出现顺序取路径参数名（去重）。
+//
+// 导出的文档必须为每个 `{param}` 声明 `in: path`，否则产出的规范不合规，
+// 其它工具会把它当成普通路径字符串。
+func pathParameterNames(pathname string) []string {
+	names := make([]string, 0, 2)
+	for _, match := range pathParameterPattern.FindAllStringSubmatch(pathname, -1) {
+		name := strings.TrimSpace(match[1])
+		if name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		seen := false
+		for _, existing := range names {
+			if existing == name {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// openAPIPathParameter 生成 OpenAPI 3 的路径参数声明。
+func openAPIPathParameter(name string) map[string]any {
+	return map[string]any{
+		"name":     name,
+		"in":       "path",
+		"required": true,
+		"schema":   map[string]any{"type": "string"},
+	}
+}
+
+// swagger2PathParameter 生成 Swagger 2 的路径参数声明（类型写在参数上）。
+func swagger2PathParameter(name string) map[string]any {
+	return map[string]any{
+		"name":     name,
+		"in":       "path",
+		"required": true,
+		"type":     "string",
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -176,10 +296,13 @@ func buildSwagger2(params values.ExportParams, title string) (*values.ExportResu
 			continue
 		}
 		switch {
-		case strings.HasPrefix(origin, "{{"):
-			// Swagger 2 装不下变量形式的基础地址，用扩展字段保住它，导入时再还原。
+		case strings.Contains(origin, "{{"):
+			// Swagger 2 装不下变量形式的基础地址（`https://{{host}}` 也装不下，
+			// url.Parse 会直接拒绝），统一用扩展字段保住整段 origin，导入时再还原。
 			if templated == "" {
 				templated = origin
+			} else if templated != origin {
+				ctx.warn("duplicateServer", origin, item.Name)
 			}
 		case host == "":
 			if parsed, err := url.Parse(origin); err == nil && parsed.Host != "" {
@@ -216,6 +339,7 @@ func buildSwagger2(params values.ExportParams, title string) (*values.ExportResu
 	if variables := openapiExportVariables(params.Variables); len(variables) > 0 {
 		document["x-dbx-variables"] = variables
 	}
+	result.SecretsOmitted = secretVariableCount(params.Variables)
 	content, encodeFailure := encodeDocument(document, syntax)
 	if encodeFailure != nil {
 		return nil, encodeFailure
@@ -250,6 +374,10 @@ func buildSwagger2Operation(ctx *parseContext, item values.ExportItem, where str
 	}
 
 	parameters := make([]any, 0, len(queryRows)+len(http.Headers))
+	// 路径模板里的 `{param}` 必须有 in: path 声明，Swagger 2 与 OpenAPI 3 一样。
+	for _, name := range pathParameterNames(where) {
+		parameters = append(parameters, swagger2PathParameter(name))
+	}
 	for _, row := range queryRows {
 		parameters = append(parameters, swagger2ValueParam("query", row))
 	}
@@ -277,6 +405,9 @@ func buildSwagger2Operation(ctx *parseContext, item values.ExportItem, where str
 				"in":       "body",
 				"required": true,
 				"schema":   schemaForValue(example, 0),
+				// Swagger 2 没有 requestBody，示例值只能挂在 body 参数上；
+				// 不写它，再导入时只能按 schema 生成 `string` / `0` 占位值。
+				"example": example,
 			})
 			consumes = "application/json"
 		}
@@ -291,6 +422,7 @@ func buildSwagger2Operation(ctx *parseContext, item values.ExportItem, where str
 				"in":       "body",
 				"required": true,
 				"schema":   map[string]any{"type": "string"},
+				"example":  http.BodyText,
 			})
 			consumes = contentType
 		}
@@ -382,7 +514,13 @@ func buildOpenAPI(params values.ExportParams, title string) (*values.ExportResul
 		if _, exists := entry[method]; exists {
 			ctx.warn("duplicateOperation", pathname, item.Name)
 		}
-		entry[method] = buildOpenAPIOperation(ctx, item, pathname)
+		// 多 host 的请求必须在 operation 级带自己的 servers：只把 origin 写进
+		// 文档级 servers 时，导入侧只能取第一个，跨主机请求会被悄悄改到别的主机。
+		operationServer := ""
+		if origin != servers[0] {
+			operationServer = origin
+		}
+		entry[method] = buildOpenAPIOperation(ctx, item, pathname, operationServer)
 		result.Exported++
 	}
 
@@ -403,6 +541,7 @@ func buildOpenAPI(params values.ExportParams, title string) (*values.ExportResul
 	if variables := openapiExportVariables(params.Variables); len(variables) > 0 {
 		document["x-dbx-variables"] = variables
 	}
+	result.SecretsOmitted = secretVariableCount(params.Variables)
 	content, encodeFailure := encodeDocument(document, syntax)
 	if encodeFailure != nil {
 		return nil, encodeFailure
@@ -413,7 +552,7 @@ func buildOpenAPI(params values.ExportParams, title string) (*values.ExportResul
 	return result, nil
 }
 
-func buildOpenAPIOperation(ctx *parseContext, item values.ExportItem, pathname string) map[string]any {
+func buildOpenAPIOperation(ctx *parseContext, item values.ExportItem, pathname, operationServer string) map[string]any {
 	http := item.HTTP
 	operation := map[string]any{
 		"summary":   operationSummary(item),
@@ -422,6 +561,9 @@ func buildOpenAPIOperation(ctx *parseContext, item values.ExportItem, pathname s
 	if folder := normalizeFolder(item.Folder); folder != "" {
 		// 用 tag 保存目录归属：导入时把 tags[0] 还原成目录，导出再导入不会丢层级。
 		operation["tags"] = []any{folder}
+	}
+	if operationServer != "" {
+		operation["servers"] = []any{map[string]any{"url": operationServer}}
 	}
 
 	// URL 里的内联查询串也是请求的一部分：先拆成参数行，再和 params 去重合并，
@@ -439,6 +581,10 @@ func buildOpenAPIOperation(ctx *parseContext, item values.ExportItem, pathname s
 		queryRows = appendUniqueRow(queryRows, values.KeyValue{Name: name, Value: row.Value})
 	}
 	parameters := make([]any, 0, len(queryRows)+len(http.Headers))
+	// 路径模板里的每个 `{param}` 都要显式声明成 in: path，否则文档不合规。
+	for _, name := range pathParameterNames(pathname) {
+		parameters = append(parameters, openAPIPathParameter(name))
+	}
 	for _, row := range queryRows {
 		parameters = append(parameters, map[string]any{
 			"name":     row.Name,
@@ -602,8 +748,14 @@ func newPostmanFolder(name string) *postmanFolder {
 }
 
 // ensure 按 "a/b/c" 创建（或复用）目录节点，返回最深层节点。
+//
+// 空目录名表示"根级请求"：直接返回根节点，不能建一个 name 为空的子目录——
+// 它写进文档后再导入会被补成 "Folder"，与真实的同名目录混在一起。
 func (f *postmanFolder) ensure(folder string, ctx *parseContext) (*postmanFolder, bool) {
 	node := f
+	if strings.TrimSpace(folder) == "" {
+		return node, true
+	}
 	path := ""
 	for _, segment := range strings.Split(folder, "/") {
 		path = joinFolder(path, segment)
@@ -667,6 +819,7 @@ func buildPostman(params values.ExportParams, title string) (*values.ExportResul
 	if variables := postmanExportVariables(params.Variables); len(variables) > 0 {
 		document["variable"] = variables
 	}
+	result.SecretsOmitted = secretVariableCount(params.Variables)
 	data, err := json.MarshalIndent(document, "", "  ")
 	if err != nil {
 		return nil, apperr.Internal("Cannot encode the Postman collection: %s", err.Error())
@@ -748,6 +901,11 @@ func buildPostmanBody(ctx *parseContext, item values.ExportItem) (map[string]any
 	case "xml":
 		return rawPostmanBody(http.BodyText, "xml")
 	case "form", "multipart":
+		// Postman 的 urlencoded 表达不了 multipart：纯文本字段只能降级，
+		// 再导入时 bodyType 会从 multipart 变成 form，必须让用户知道。
+		if normalizeExportBodyType(http.BodyType) == "multipart" {
+			ctx.warn("multipartDegraded", item.Name, "multipart")
+		}
 		rows := make([]any, 0, len(http.FormRows))
 		for _, row := range http.FormRows {
 			if strings.EqualFold(row.Kind, "file") {
@@ -824,6 +982,23 @@ func appendUniqueRow(rows []values.KeyValue, row values.KeyValue) []values.KeyVa
 		}
 	}
 	return append(rows, row)
+}
+
+// secretVariableCount 统计因 secret 被跳过的变量条数。
+//
+// secret 永远不落进导出物，但"集合里少了几个变量"必须让用户看得见，
+// 否则他会在导入后才发现 {{token}} 全都缺值。
+func secretVariableCount(variables []values.ExportVariable) int {
+	count := 0
+	for _, variable := range variables {
+		if strings.TrimSpace(variable.Name) == "" {
+			continue
+		}
+		if variable.Secret {
+			count++
+		}
+	}
+	return count
 }
 
 // openapiExportVariables 把环境变量挂到扩展字段上，secret 永远不导出。

@@ -8,7 +8,9 @@ package collection
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -110,7 +112,7 @@ func displayName(fileName string) string {
 // detectFormat 按文档特征识别格式；识别不出时交给调用方给出可操作的错误。
 func detectFormat(doc map[string]any) string {
 	if value, ok := doc["openapi"]; ok {
-		if strings.HasPrefix(strings.TrimSpace(asStringValue(value)), "3.") {
+		if openAPIMajorVersion(value) == 3 {
 			return "openapi3"
 		}
 	}
@@ -127,6 +129,33 @@ func detectFormat(doc map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// openAPIMajorVersion 取 `openapi` 字段的主版本号。
+//
+// YAML 把未加引号的 `3.0` 读成 float64（3），`3` 读成 int，`3.0.0` 只能当字符串；
+// 以前按字符串前缀 `3.` 判断，`openapi: 3.0` 会被直接拒绝。这里统一按数值比较。
+func openAPIMajorVersion(value any) int {
+	switch typed := value.(type) {
+	case int:
+		return typed
+	case int64:
+		return int(typed)
+	case float64:
+		return int(typed)
+	}
+	text := strings.TrimSpace(asStringValue(value))
+	if text == "" {
+		return 0
+	}
+	if dot := strings.IndexByte(text, '.'); dot >= 0 {
+		text = text[:dot]
+	}
+	major, err := strconv.Atoi(text)
+	if err != nil {
+		return 0
+	}
+	return major
 }
 
 func unsupportedFormat(doc map[string]any) *apperr.Error {
@@ -231,6 +260,42 @@ func (c *parseContext) addRequest(request values.PlannedRequest) {
 		return
 	}
 	c.plan.Requests = append(c.plan.Requests, request)
+}
+
+// 导入变量的约束，与前端 model.js 的 VARIABLE_COUNT_LIMIT / VARIABLE_VALUE_LIMIT
+// 保持一致：这里先过滤掉一定用不了的条目，避免预览里显示"导入了"、环境里却没有。
+const (
+	maxImportedVariables    = 200
+	maxImportedVariableSize = 16 * 1024
+)
+
+var importedVariableNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// importExtensionVariables 读取 `x-dbx-variables`（变量名 → 值的对象）。
+//
+// 这是我们自己的导出写进 OpenAPI / Swagger 的扩展字段；以前只写不读，
+// 带 `{{baseUrl}}` 的请求导出再导入后全部变成缺失变量。
+func importExtensionVariables(raw any) []values.ImportVariable {
+	mapping := asMap(raw)
+	if len(mapping) == 0 {
+		return nil
+	}
+	variables := make([]values.ImportVariable, 0, len(mapping))
+	for _, name := range sortedKeys(mapping) {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || !importedVariableNamePattern.MatchString(trimmed) {
+			continue
+		}
+		if len(variables) >= maxImportedVariables {
+			break
+		}
+		value := asStringValue(mapping[name])
+		if len(value) > maxImportedVariableSize {
+			value = strings.ToValidUTF8(value[:maxImportedVariableSize], "")
+		}
+		variables = append(variables, values.ImportVariable{Name: trimmed, Value: value})
+	}
+	return variables
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +443,21 @@ func collectionTitle(doc map[string]any, fallback string) string {
 		return fallback
 	}
 	return truncateRunes(title, 120)
+}
+
+// joinRequestURL 拼出请求地址。
+//
+// 纯模板基址（`{{baseUrl}}`）配根路径时不补尾斜杠：导出时 `{{baseUrl}}` 被写成
+// server、路径写成 `/`，再导入就成了 `{{baseUrl}}/`——同一个地址变了字符串，变量
+// 展开后还会多一个无意义的 `/`。
+func joinRequestURL(base, path string) string {
+	trimmedBase := strings.TrimSpace(base)
+	trimmedPath := strings.TrimSpace(path)
+	if trimmedBase != "" && (trimmedPath == "" || trimmedPath == "/") &&
+		pathTemplatePattern.FindString(trimmedBase) == trimmedBase {
+		return trimmedBase
+	}
+	return joinURL(trimmedBase, trimmedPath)
 }
 
 // joinURL 拼出完整地址；路径为空时补 "/"，基址为空时返回原始路径。

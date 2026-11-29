@@ -39,18 +39,40 @@ func parsePostman(doc map[string]any) (*values.ImportPlan, *apperr.Error) {
 	return ctx.plan, nil
 }
 
-func postmanVariables(raw []any) []values.KeyValue {
-	variables := make([]values.KeyValue, 0, len(raw))
+func postmanVariables(raw []any) []values.ImportVariable {
+	variables := make([]values.ImportVariable, 0, len(raw))
 	for _, entry := range raw {
 		mapping := asMap(entry)
+		if mapping == nil {
+			continue
+		}
 		name := strings.TrimSpace(asStringValue(mapping["key"]))
 		if name == "" {
 			name = strings.TrimSpace(asStringValue(mapping["name"]))
 		}
-		if name == "" {
+		name = strings.TrimSpace(name)
+		if name == "" || !importedVariableNamePattern.MatchString(name) {
 			continue
 		}
-		variables = append(variables, values.KeyValue{Name: name, Value: asStringValue(mapping["value"])})
+		if len(variables) >= maxImportedVariables {
+			break
+		}
+		value := asStringValue(mapping["value"])
+		if len(value) > maxImportedVariableSize {
+			value = strings.ToValidUTF8(value[:maxImportedVariableSize], "")
+		}
+		// Postman 用 `disabled: true` 表示停用，少数导出物写 `enabled: false`；两种都认。
+		// secret 由 `type: "secret"` 标记，导入后要保持掩码与"导出跳过"的语义。
+		disabled := asBool(mapping["disabled"])
+		if enabled, ok := mapping["enabled"]; ok && enabled != nil && !asBool(enabled) {
+			disabled = true
+		}
+		variables = append(variables, values.ImportVariable{
+			Name:     name,
+			Value:    value,
+			Disabled: disabled,
+			Secret:   strings.EqualFold(strings.TrimSpace(asStringValue(mapping["type"])), "secret"),
+		})
 	}
 	return variables
 }
@@ -112,7 +134,7 @@ func (c *parseContext) buildPostmanRequest(item map[string]any, rawRequest any, 
 		http.Method = method
 	}
 
-	http.URL, http.Params = postmanURL(request["url"])
+	http.URL, http.Params = c.postmanURL(request["url"], collapseSpaces(asString(item["name"])))
 	if strings.TrimSpace(http.URL) == "" {
 		c.skip("invalidUrl", collapseSpaces(asString(item["name"])), "")
 		return nil
@@ -145,15 +167,22 @@ func (c *parseContext) buildPostmanRequest(item map[string]any, rawRequest any, 
 
 // postmanURL 解析 url 字段（字符串或结构化对象）。
 //
-// 结构化对象里 raw 与 query 描述的是同一段地址：有 query 行时把 raw 里的
-// `?...` 去掉，否则查询参数会重复两次。
-func postmanURL(value any) (string, []values.KeyValue) {
+// 结构化对象里 raw 与 query 描述的是同一段地址。以前一看到 query 行就把 raw 的
+// `?...` 整段截断，raw 里比结构化列表多出来的参数就此消失；现在以 raw 的查询串
+// 为底，再用结构化行覆盖同名的、追加没有的。
+//
+// `:id` 这种路径变量按 `url.variable` 里的声明替换；没有声明或值为空时保留原文
+// 并告警，绝不把字面量 `:id` 当成路径发出去而不吭声。
+func (c *parseContext) postmanURL(value any, where string) (string, []values.KeyValue) {
 	switch typed := value.(type) {
 	case string:
 		return strings.TrimSpace(typed), nil
 	case map[string]any:
 		raw := strings.TrimSpace(asString(typed["raw"]))
-		rows := make([]values.KeyValue, 0, 4)
+		if raw == "" {
+			raw = composePostmanURL(typed)
+		}
+		base, rows := splitQueryRows(raw)
 		for _, entry := range asSlice(typed["query"]) {
 			query := asMap(entry)
 			if query == nil || asBool(query["disabled"]) {
@@ -163,19 +192,71 @@ func postmanURL(value any) (string, []values.KeyValue) {
 			if name == "" {
 				continue
 			}
-			rows = append(rows, values.KeyValue{Name: name, Value: asStringValue(query["value"])})
+			rows = upsertQueryRow(rows, values.KeyValue{Name: name, Value: asStringValue(query["value"])})
 		}
-		if raw == "" {
-			raw = composePostmanURL(typed)
-		}
-		if len(rows) > 0 {
-			if index := strings.Index(raw, "?"); index >= 0 {
-				raw = raw[:index]
-			}
-		}
-		return raw, rows
+		return c.applyPostmanPathVariables(base, asSlice(typed["variable"]), where), rows
 	}
 	return "", nil
+}
+
+// upsertQueryRow 覆盖同名参数，保留原有顺序。
+func upsertQueryRow(rows []values.KeyValue, row values.KeyValue) []values.KeyValue {
+	for index := range rows {
+		if rows[index].Name == row.Name {
+			rows[index].Value = row.Value
+			return rows
+		}
+	}
+	return append(rows, row)
+}
+
+// postmanPathVariablePattern 只认路径段开头的 `:name`。
+//
+// 前面必须是 `/` 或字符串开头：否则 `http://localhost:8080` 里的端口会被当成
+// 名为 `8080` 的路径变量。
+var postmanPathVariablePattern = regexp.MustCompile(`(^|/):([A-Za-z0-9_-][A-Za-z0-9_.-]*)`)
+
+// applyPostmanPathVariables 用 `url.variable` 的声明替换路径里的 `:name`。
+func (c *parseContext) applyPostmanPathVariables(rawURL string, declarations []any, where string) string {
+	if !strings.Contains(rawURL, ":") {
+		return rawURL
+	}
+	byName := make(map[string]string, len(declarations))
+	for _, entry := range declarations {
+		mapping := asMap(entry)
+		if mapping == nil {
+			continue
+		}
+		name := strings.TrimSpace(asStringValue(mapping["key"]))
+		if name == "" {
+			name = strings.TrimSpace(asStringValue(mapping["id"]))
+		}
+		if name == "" {
+			continue
+		}
+		byName[name] = asStringValue(mapping["value"])
+	}
+	matches := postmanPathVariablePattern.FindAllStringSubmatchIndex(rawURL, -1)
+	if len(matches) == 0 {
+		return rawURL
+	}
+	var builder strings.Builder
+	last := 0
+	for _, match := range matches {
+		builder.WriteString(rawURL[last:match[0]])
+		// 前缀（`/` 或字符串开头）要原样写回，否则 `/users/:id` 会粘成 `/users42`。
+		builder.WriteString(rawURL[match[2]:match[3]])
+		name := rawURL[match[4]:match[5]]
+		if value, ok := byName[name]; ok && value != "" {
+			builder.WriteString(value)
+		} else {
+			c.warn("missingPathVariable", where, name)
+			builder.WriteString(":" + name)
+		}
+		last = match[1]
+	}
+	builder.WriteString(rawURL[last:])
+	return builder.String()
 }
 
 // composePostmanURL 在 raw 缺失时按 protocol / host / port / path 还原地址。
@@ -380,6 +461,10 @@ func postmanAuthField(auth map[string]any, scheme, key string) string {
 func (c *parseContext) checkUnresolvedVariables() {
 	known := make(map[string]bool, len(c.plan.Variables))
 	for _, variable := range c.plan.Variables {
+		// 停用的变量不会参与展开，把它当成"已定义"会让请求带着旧值发出去。
+		if variable.Disabled {
+			continue
+		}
 		known[variable.Name] = true
 	}
 	report := func(where, text string) {

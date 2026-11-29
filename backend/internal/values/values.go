@@ -59,6 +59,17 @@ type GRPCRequest struct {
 	SchemaMode string     `json:"schemaMode,omitempty"`
 }
 
+// ImportVariable 是导入计划里的一个变量行。
+//
+// 用 Disabled 而不是 Enabled：JSON 的零值是 false，写成 Enabled 时必须依赖
+// `omitempty` 的缺失语义，前端一读就会把"没写"当成"停用"。这里让缺省值表示启用。
+type ImportVariable struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Disabled bool   `json:"disabled,omitempty"`
+	Secret   bool   `json:"secret,omitempty"`
+}
+
 // CollectionNotice 是导入 / 导出过程中的一条警告或跳过原因。
 //
 // Code 是稳定的机器可读分类，前端据此选择文案；Path / Detail 只放定位信息与名字，
@@ -85,7 +96,7 @@ type ImportPlan struct {
 	BaseURL   string             `json:"baseUrl,omitempty"`
 	Folders   []string           `json:"folders,omitempty"`
 	Requests  []PlannedRequest   `json:"requests"`
-	Variables []KeyValue         `json:"variables,omitempty"`
+	Variables []ImportVariable   `json:"variables,omitempty"`
 	Warnings  []CollectionNotice `json:"warnings,omitempty"`
 	Skipped   []CollectionNotice `json:"skipped,omitempty"`
 }
@@ -124,4 +135,7 @@ type ExportResult struct {
 	Exported int                `json:"exported"`
 	Skipped  []CollectionNotice `json:"skipped,omitempty"`
 	Warnings []CollectionNotice `json:"warnings,omitempty"`
+	// SecretsOmitted 是随文档跳过的 secret 变量条数：secret 永远不落进导出物，
+	// 但用户需要知道"集合里少了几个变量"，不能让他们自己数。
+	SecretsOmitted int `json:"secretsOmitted,omitempty"`
 }
