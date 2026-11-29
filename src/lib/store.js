@@ -30,6 +30,7 @@ import {
   envFileText,
   errorMessage,
   fileNameFromUrl,
+  fitHistoryPayload,
   folderAncestors,
   folderParent,
   formatBytes,
@@ -49,6 +50,7 @@ import {
   normalizeFolder,
   normalizeSettings,
   normalizeVariables,
+  parseEnvFile,
   parsePostmanEnvironment,
   planFormFiles,
   postmanEnvironmentJson,
@@ -76,6 +78,7 @@ import {
   uid,
   VARIABLE_COUNT_LIMIT,
   VARIABLE_VALUE_LIMIT,
+  variablesBudgetIssue,
   variableNameIssue,
   variableRowsIssue,
 } from "./model.js";
@@ -362,6 +365,8 @@ export function scheduleDraftPersist() {
   }, 450);
 }
 
+let storageErrorAt = 0;
+
 async function persistSavedIndex(index) {
   await storage.set("saved.index", index);
 }
@@ -417,20 +422,82 @@ export function listFolders() {
 // - 切环境不改草稿，草稿 / 历史 / 快照里始终是 `{{name}}` 原文；
 // - secret 值只在这里和展开后的请求参数里出现，不进历史、不进导出（默认）。
 
-async function persistVariables(variables) {
-  await storage.set("variables", variables);
+/**
+ * 变量写入状态。
+ *
+ * lastPersisted 是"存储里确实有"的那一份：写入失败时用它回滚内存态，避免出现
+ * 「界面有、重载后没有」。计时器负责去抖——逐字符编辑时每个按键都写整份变量
+ * 既慢，又会在接近上限时连续触发失败提示。
+ */
+let variablesTimer = null;
+let variablesPending = null;
+let variablesWriting = false;
+let lastPersistedVariables = null;
+let variablesErrorAt = 0;
+
+const VARIABLES_DEBOUNCE_MS = 250;
+const VARIABLES_ERROR_TOAST_MS = 3000;
+
+function variablesBudgetToast(issue) {
+  showToast(t("variablesTooLarge", { size: formatBytes(issue.size), limit: formatBytes(issue.limit) }), "error");
+}
+
+function variablesWriteFailedToast() {
+  const now = Date.now();
+  if (now - variablesErrorAt < VARIABLES_ERROR_TOAST_MS) return;
+  variablesErrorAt = now;
+  showToast(t("variablesSaveFailed"), "error");
+}
+
+/** 立刻写一次变量集；失败时回滚内存态并把原因说清楚。 */
+async function flushVariables() {
+  if (variablesWriting || !variablesPending) return;
+  const payload = variablesPending;
+  variablesPending = null;
+  variablesWriting = true;
+  try {
+    const stored = await storage.set("variables", payload);
+    if (stored) {
+      lastPersistedVariables = payload;
+      return;
+    }
+    const fallback = lastPersistedVariables || defaultVariables();
+    update((s) => ({ ...s, variables: fallback }));
+    variablesWriteFailedToast();
+  } finally {
+    variablesWriting = false;
+  }
+  // 写入期间又有新编辑：接着写最新的一份。
+  if (variablesPending) void flushVariables();
+}
+
+function scheduleVariablesPersist(variables) {
+  variablesPending = variables;
+  clearTimeout(variablesTimer);
+  variablesTimer = setTimeout(() => {
+    variablesTimer = null;
+    void flushVariables();
+  }, VARIABLES_DEBOUNCE_MS);
 }
 
 /**
- * 变量写入的唯一入口：先归一化再落盘，避免界面上的临时结构漏进存储。
+ * 变量写入的唯一入口：先归一化、再按预算拦截，最后落盘。
  *
  * keepBlank 必须打开：编辑期刚新增的空白行也是合法状态，归一化若把它们丢掉，
  * 「新增变量」按钮就会看起来没反应。
+ *
+ * 超出单值预算时**不更新内存态**：把界面状态改成写不进去的样子，等于制造
+ * 「显示已保存、重载后消失」。调用方拿到的仍是当前（未超预算的）变量集。
  */
 function patchVariables(next) {
   const variables = normalizeVariables(next, { keepBlank: true });
+  const issue = variablesBudgetIssue(variables);
+  if (issue) {
+    variablesBudgetToast(issue);
+    return current().variables;
+  }
   update((s) => ({ ...s, variables }));
-  void persistVariables(variables);
+  scheduleVariablesPersist(variables);
   return variables;
 }
 
@@ -597,6 +664,42 @@ export function importVariablesEnvironment(value) {
 }
 
 /**
+ * 导入 `.env` 文本（README 承诺过、但实现里只有导出）。
+ *
+ * 与环境导入共用同一套"新环境不覆盖、同名加序号"的规则；空文件或没有一条合法
+ * KEY=VALUE 时给出可操作的提示，而不是建一个空环境。
+ */
+export function importEnvText(text, fileName = "") {
+  const rows = parseEnvFile(text);
+  if (!rows.length) {
+    showToast(t("envImportInvalid"), "error");
+    return "";
+  }
+  const issue = variableRowsIssue(rows);
+  if (issue) {
+    showToast(
+      issue.reason === "count"
+        ? t("variableCountLimit", { limit: VARIABLE_COUNT_LIMIT })
+        : t("variableValueLimit", { name: issue.name || t("variable"), size: formatBytes(VARIABLE_VALUE_LIMIT) }),
+      "error",
+    );
+    return "";
+  }
+  const variables = current().variables;
+  const id = uid();
+  // 文件名去掉扩展名就是最自然的环境名；没有文件名时用通用兜底。
+  const base = String(fileName || "").replace(/\.[^.]+$/, "").trim() || t("importedEnvironment");
+  const name = uniqueEnvironmentName(base, variables.environments);
+  patchVariables({
+    ...variables,
+    environments: [...variables.environments, { id, name, variables: rows }],
+    activeEnvironmentId: id,
+  });
+  showToast(t("environmentImported", { name, count: rows.length }), "ok");
+  return id;
+}
+
+/**
  * 导出某个作用域（"global" 或环境 id）的变量。
  *
  * format 为 `postman` 或 `dotenv`；secret 默认跳过，只有显式勾选才写出明文。
@@ -665,7 +768,15 @@ export async function initialize() {
 
   storage = host.createStorage({
     onDegraded: () => update((s) => ({ ...s, storageAvailable: false })),
-    onWriteFailed: () => showToast(t("storageUnavailable"), "warn"),
+    // 变量写入有自己的回滚与提示（见 flushVariables），这里只处理其它键。
+    // 每次失败都要能看见：只提示第一次会让后续失败又变成静默丢数据。
+    onWriteFailed: (key) => {
+      if (key === "variables") return;
+      const now = Date.now();
+      if (now - storageErrorAt < VARIABLES_ERROR_TOAST_MS) return;
+      storageErrorAt = now;
+      showToast(t("storageUnavailable"), "warn");
+    },
   });
 
   const [savedIndex, folderIndex, historyIndex, storedSettings, storedVariables, draft] = await Promise.all([
@@ -678,6 +789,8 @@ export async function initialize() {
   ]);
 
   const settings = normalizeSettings(storedSettings);
+  // 记住"存储里确实有的那一份"，变量写入失败时用它回滚。
+  lastPersistedVariables = normalizeVariables(storedVariables);
   update((s) => ({
     ...s,
     ready: true,
@@ -1429,14 +1542,24 @@ function historySnapshot(payload) {
 
 /** 记录一条历史。相同内容连续发送时不重复记录。 */
 async function addHistory(rawPayload) {
-  const payload = historySnapshot(rawPayload);
+  let payload = historySnapshot(rawPayload);
   const signature = JSON.stringify({ protocol: payload.protocol, http: payload.http, grpc: payload.grpc });
   const index = current().historyIndex;
   if (index[0] && index[0].signature === signature) return;
 
+  // 超过宿主单值上限时先保留摘要、砍掉正文（见 fitHistoryPayload），
+  // 砍完仍写不进去才跳过并提示——绝不静默丢弃。
+  const fitted = fitHistoryPayload(payload, SAVE_LIMIT);
+  payload = fitted.payload;
+  const truncated = fitted.truncated;
+
   const id = uid();
   const stored = await storage.set(historyKey(id), payload);
-  if (!stored) return;
+  if (!stored) {
+    // 连砍掉正文都写不进去：必须让用户知道这条记录没留下来。
+    showToast(t("historySaveFailed"), "warn");
+    return;
+  }
 
   const historyIndex = [
     {
@@ -1455,6 +1578,7 @@ async function addHistory(rawPayload) {
   }
   update((s) => ({ ...s, historyIndex }));
   await storage.set("history.index", historyIndex);
+  if (truncated) showToast(t("historyBodyTruncated"), "warn");
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,6 +1880,11 @@ export async function applyImportPlan(options = {}) {
   const s = current();
   let folderIndex = s.folderIndex;
   for (const item of records) folderIndex = ensureFolderPath(folderIndex, item.folder);
+  // 空目录也要建出来：预览里列了 N 个目录，导入后侧栏只少几个的话，
+  // 用户会以为导入不完整（Postman 的空目录是合法的组织结构）。
+  for (const folder of Array.isArray(plan.folders) ? plan.folders : []) {
+    folderIndex = ensureFolderPath(folderIndex, joinFolderPath(targetFolder, folder));
+  }
   const savedIndex = [
     ...records.map((item) => ({
       id: item.id,
@@ -1784,27 +1913,29 @@ export async function applyImportPlan(options = {}) {
   // 一次导入只留一条轻提示：环境是否建成功、丢了几个变量、跳过了几条重名，
   // 都合并到同一句里，避免后一条把前一条覆盖掉。
   const imported = records.length;
+  let message;
+  let tone = "ok";
   if (environment?.name) {
-    showToast(
-      environment.dropped
-        ? t("importedWithEnvironmentPartial", {
-            count: imported,
-            environment: environment.name,
-            dropped: environment.dropped,
-          })
-        : t("importedWithEnvironment", { count: imported, environment: environment.name }),
-      environment.dropped ? "warn" : "ok",
-    );
+    message = environment.dropped
+      ? t("importedWithEnvironmentPartial", {
+          count: imported,
+          environment: environment.name,
+          dropped: environment.dropped,
+        })
+      : t("importedWithEnvironment", { count: imported, environment: environment.name });
+    tone = environment.dropped ? "warn" : "ok";
   } else if (environment) {
-    showToast(
-      t("importedButEnvironmentSkipped", { count: imported, variables: environment.skipped }),
-      "warn",
-    );
-  } else if (skipped) {
-    showToast(t("importedSkippedToast", { count: imported, skipped }), "warn");
+    message = t("importedButEnvironmentSkipped", { count: imported, variables: environment.skipped });
+    tone = "warn";
   } else {
-    showToast(t("importedToast", { count: imported }), "ok");
+    message = t("importedToast", { count: imported });
   }
+  // 跳过条数以前会被"已建环境"那条覆盖掉；这里合并进同一句，用户一次看全。
+  if (skipped) {
+    message += t("importSkippedSuffix", { skipped });
+    tone = "warn";
+  }
+  showToast(message, tone);
   return true;
 }
 
@@ -1826,8 +1957,9 @@ function createEnvironmentFromImport(name, rows) {
     normalized.push({
       name: variableName,
       value: row.value === undefined || row.value === null ? "" : String(row.value),
-      enabled: true,
-      secret: false,
+      // 后端用 disabled 表达停用（缺省即启用）；secret 保持标记，导出时仍会被过滤。
+      enabled: row?.disabled !== true,
+      secret: row?.secret === true,
     });
     if (variableRowsIssue(normalized)) {
       normalized.pop();
@@ -1893,11 +2025,14 @@ function exportHttpPayload(http) {
  *
  * 停用的行与没有说话名字的行跳过；secret 的值在导出侧会被过滤掉，这里保留标记。
  */
-function exportVariableRows(variables, environmentId) {
-  // 指定的环境找不到时返回空：宁可少带变量，也不要把全局变量当成那个环境导出去。
-  const env = variables.environments.find((item) => item.id === environmentId);
-  if (!env) return [];
-  const rows = env.variables;
+function exportVariableRows(variables, scope) {
+  if (!scope) return [];
+  // "global" 是显式选择的全局变量；其余按环境 id 找，找不到就返回空：
+  // 宁可少带变量，也不要把全局变量当成那个环境导出去。
+  const rows =
+    scope === "global"
+      ? variables.globals
+      : variables.environments.find((item) => item.id === scope)?.variables;
   return (Array.isArray(rows) ? rows : [])
     .filter((row) => row && row.enabled !== false && String(row.name || "").trim())
     .map((row) => ({ name: String(row.name).trim(), value: String(row.value ?? ""), secret: row.secret === true }));
@@ -1965,8 +2100,9 @@ export async function buildCollectionExport(options = {}) {
   }
 
   const title = String(options.title || "").trim() || defaultExportTitle(entries);
-  // 环境是可选附件：选了就整份变量（不含敏感值）跟着文档走，不选就是空。
-  const variables = options.environmentId ? exportVariableRows(s.variables, options.environmentId) : [];
+  // 变量是可选附件：选了环境（或显式选「全局变量」）就整份跟着文档走，不选就是空。
+  const scope = String(options.environmentId || "");
+  const variables = scope ? exportVariableRows(s.variables, scope) : [];
 
   update((cur) => ({ ...cur, exporting: true }));
   try {
@@ -1977,10 +2113,18 @@ export async function buildCollectionExport(options = {}) {
     );
     const exported = Number(result?.exported) || 0;
     const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+    const secretsOmitted = Number(result?.secretsOmitted) || 0;
     if (!exported) {
       // 一条都导不出来：不写空文件，把原因（每种格式支持的请求各不相同）留在结果面板里。
       showToast(t("exportNothingSuitable"), "warn");
-      return { target, exported: 0, skipped, warnings: Array.isArray(result?.warnings) ? result.warnings : [], delivery: "" };
+      return {
+        target,
+        exported: 0,
+        skipped,
+        warnings: Array.isArray(result?.warnings) ? result.warnings : [],
+        secretsOmitted,
+        delivery: "",
+      };
     }
     const content = String(result?.content || "");
     if (!content.trim()) {
@@ -1997,18 +2141,28 @@ export async function buildCollectionExport(options = {}) {
       return null;
     }
     const skippedCount = skipped.length;
+    let message;
+    let tone = "ok";
     if (skippedCount) {
-      showToast(t("exportedWithSkips", { count: exported, skipped: skippedCount }), "warn");
+      message = t("exportedWithSkips", { count: exported, skipped: skippedCount });
+      tone = "warn";
     } else if (delivery === "copied") {
-      showToast(t("exportedCopied", { count: exported }), "ok");
+      message = t("exportedCopied", { count: exported });
     } else {
-      showToast(t("exportedToast", { count: exported }), "ok");
+      message = t("exportedToast", { count: exported });
     }
+    // secret 永远不进导出物，但"少了几个变量"必须说出来，否则用户导入后才发现变量缺值。
+    if (secretsOmitted) {
+      message += t("exportSecretsOmittedSuffix", { count: secretsOmitted });
+      tone = "warn";
+    }
+    showToast(message, tone);
     return {
       target,
       exported,
-      skipped: Array.isArray(result.skipped) ? result.skipped : [],
+      skipped,
       warnings: Array.isArray(result.warnings) ? result.warnings : [],
+      secretsOmitted,
       delivery,
     };
   } catch (error) {

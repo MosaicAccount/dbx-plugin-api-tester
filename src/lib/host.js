@@ -477,7 +477,7 @@ export function onProtoFileDrop(handler, options = {}) {
  *
  * 宿主声明了 host.storage 且能力位未显式关闭时使用真实存储；否则退化为内存存储，
  * 并通过 onDegraded 通知上层展示提示。上层不需要关心用的是哪一种。
- * @param {{ onDegraded?: () => void, onWriteFailed?: () => void }} [hooks]
+ * @param {{ onDegraded?: () => void, onWriteFailed?: (key: string) => void }} [hooks]
  * @returns {PluginStorage}
  */
 export function createStorage(hooks = {}) {
@@ -491,7 +491,6 @@ export function createStorage(hooks = {}) {
   );
 
   if (!supported && hooks.onDegraded) hooks.onDegraded();
-  let warned = false;
 
   return {
     get(key) {
@@ -504,10 +503,9 @@ export function createStorage(hooks = {}) {
           await plugin.storage.set(key, value);
           return true;
         } catch {
-          if (!warned) {
-            warned = true;
-            hooks.onWriteFailed?.();
-          }
+          // 每次失败都通知上层：只提示第一次会让后续失败又变成静默丢数据
+          // （变量在接近上限时往往连续写入失败）。去重与提示文案由上层决定。
+          hooks.onWriteFailed?.(key);
           return false;
         }
       }

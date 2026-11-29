@@ -166,7 +166,7 @@ test("展开：非法名的标记不算缺失变量", () => {
 
 // ---------------------------------------------------------------- HTTP / gRPC
 
-test("HTTP：URL、query、headers、正文、表单行都展开", () => {
+test("HTTP：URL、query、headers 与当前正文类型展开", () => {
   const map = activeVariables(variablesFixture());
   const { http, missing } = resolveHttpTemplates(
     {
@@ -187,10 +187,56 @@ test("HTTP：URL、query、headers、正文、表单行都展开", () => {
   assert.equal(http.params[0].value, "{{page}}");
   assert.equal(http.headers[0].value, "Bearer global-token");
   assert.equal(http.bodyText, '{"base":"https://dev.example.com"}');
-  assert.equal(http.formRows[0].name, "alice");
-  assert.equal(http.formRows[0].value, "global-token");
-  assert.equal(http.formRows[1].name, "upload");
+  // bodyType 是 json，表单行不会被发送，也就不展开：它的变量不该算缺失。
+  assert.equal(http.formRows[0].name, "{{user}}");
+  assert.equal(http.formRows[0].value, "{{token}}");
   assert.deepEqual(missing, ["page"]);
+});
+
+test("HTTP：隐藏的正文类型残留变量不阻断发送（P1-03）", () => {
+  const map = activeVariables(variablesFixture());
+  const cases = [
+    {
+      name: "none + 旧 JSON 正文",
+      http: { bodyType: "none", bodyText: '{"u":"{{missingJson}}"}', formRows: [] },
+      missing: [],
+    },
+    {
+      name: "json + 旧表单行",
+      http: {
+        bodyType: "json",
+        bodyText: '{"u":"{{baseUrl}}"}',
+        formRows: [{ kind: "text", name: "old", value: "{{missingRow}}", enabled: true }],
+      },
+      missing: [],
+    },
+    {
+      name: "multipart + 旧 JSON 正文",
+      http: {
+        bodyType: "multipart",
+        bodyText: '{"u":"{{missingJson}}"}',
+        formRows: [{ kind: "text", name: "field", value: "{{token}}", enabled: true }],
+      },
+      missing: [],
+    },
+    {
+      name: "form + 旧 JSON 正文",
+      http: {
+        bodyType: "form",
+        bodyText: '{"u":"{{missingJson}}"}',
+        formRows: [{ kind: "text", name: "field", value: "{{missingRow}}", enabled: true }],
+      },
+      missing: ["missingRow"],
+    },
+  ];
+  for (const testCase of cases) {
+    const { http, missing } = resolveHttpTemplates({ url: "https://x.test/", params: [], headers: [], ...testCase.http }, map);
+    assert.deepEqual(missing, testCase.missing, testCase.name);
+    // 未使用的字段保持原文，切换回去时用户还能看到自己写的内容。
+    if (testCase.http.bodyType === "none" || testCase.http.bodyType === "multipart") {
+      assert.match(http.bodyText, /\{\{missingJson\}\}/, testCase.name);
+    }
+  }
 });
 
 test("HTTP：展开返回新对象，不改动入参", () => {
