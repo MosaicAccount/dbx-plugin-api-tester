@@ -649,7 +649,10 @@ textarea {
 }
 
 .side-menu-item {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
   width: 100%;
   border: 0;
   border-radius: 7px;
@@ -665,6 +668,44 @@ textarea {
 .side-menu-item:focus-visible {
   background: color-mix(in srgb, var(--fg) 7%, transparent);
   outline: none;
+}
+
+.side-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.side-menu-item:disabled:hover {
+  background: transparent;
+}
+
+/* 菜单分组线：把"新建"和"导入/导出"分开，避免点错。 */
+.side-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.side-menu-hint {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+/* 环境下拉里的「管理变量」入口：和上面的选项用一条分隔线分开。 */
+.select-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.select-option.is-action {
+  color: var(--muted);
+}
+
+.select-option.is-action:hover,
+.select-option.is-action:focus-visible {
+  color: var(--fg);
 }
 
 .folder-chevron {
@@ -1043,16 +1084,44 @@ textarea {
   top: calc(100% + 4px);
   left: 0;
   z-index: 40;
+  display: flex;
+  flex-direction: column;
   min-width: 100%;
   width: max-content;
   max-width: min(360px, calc(100vw - 40px));
-  max-height: 260px;
-  overflow: auto;
+  /* 实际高度由触发按钮到视口边缘的距离决定，避免贴边的下拉溢出屏幕。 */
+  max-height: var(--select-max-height, 260px);
+  /* 弹层自己不滚：选项区滚动、底部动作入口固定，两者职责分开。 */
+  overflow: hidden;
   padding: 4px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
+}
+
+/*
+ * 选项区是唯一可滚动的部分。
+ *
+ * 以前整块 popup 一起滚，动作入口（「管理变量」）会被排到滚动区末尾：环境一多
+ * 就滚出视野，等于没有这个入口。把选项收进独立容器后，入口固定在底部。
+ */
+.select-options {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* 下方空间不够时向上弹：贴着窗口底部的下拉不会溢出去。 */
+.select-popup.is-drop-up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+/* 分隔线与动作入口不参与收缩，始终留在弹层底部。 */
+.select-popup > .select-separator,
+.select-popup > .select-option.is-action {
+  flex: none;
 }
 
 /* 分组下拉：组名是一条铺满整行的浅色区块条，和选项的纯文字行区分开。 */
