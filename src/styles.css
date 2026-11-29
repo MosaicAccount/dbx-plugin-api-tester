@@ -486,6 +486,8 @@ textarea {
   color: var(--proto-grpc-fg);
 }
 
+/* 未知动词（TRACE、PROPFIND、自定义方法……）直接使用这一组中性色：
+   methodTone() 返回 "other" 时不会附加 is-* 类，基础样式就是它们的样式。 */
 .method-tag {
   overflow: hidden;
   flex: none;

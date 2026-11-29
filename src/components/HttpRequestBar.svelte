@@ -12,7 +12,11 @@
   import { HTTP_METHODS, methodTone } from "../lib/model.js";
   import { cancelCurrentRequest, cancelDownload, patchHttp, sendHttp, state as appState } from "../lib/store.js";
 
-  let { t, http, sending = false, canceling = false, download = null } = $props();
+  /**
+   * oncustommethod 由 App 提供：需要用户输入的自定义方法走模态框，
+   * 组件只负责发出"想输入一个方法"的信号（组件不弹窗）。
+   */
+  let { t, http, sending = false, canceling = false, download = null, oncustommethod = null } = $props();
 
   /** 下载中也算 running（sending 同样为 true），但它有自己的取消通道。 */
   const downloading = $derived(Boolean(download));
@@ -32,6 +36,8 @@
     items={methodItems}
     value={http.method}
     ariaLabel="HTTP method"
+    actionLabel={t("customMethod")}
+    onaction={() => oncustommethod?.()}
     onchange={(value) => patchHttp({ method: value })}
   />
   <TemplateInput

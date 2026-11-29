@@ -32,6 +32,7 @@
     openHistory,
     openSaved,
     parseCollectionFile,
+    patchHttp,
     refreshTranslator,
     removeGrpcProtoFile,
     saveCurrent,
@@ -55,6 +56,8 @@
     entryMethod,
     isCollectionFileName,
     methodTone,
+    methodTokenIssue,
+    normalizeMethod,
     normalizeFolder,
     protocolTone,
     resolveGrpcTemplates,
@@ -280,6 +283,29 @@
     };
   }
 
+  /**
+   * 「自定义方法」：下拉里只列常用动词，PROPFIND、PURGE 这类要手输。
+   *
+   * 需要用户输入，所以按仓库约定交给 App 的模态框收集，而不是让请求行组件弹窗。
+   */
+  function askCustomMethod() {
+    dialog = {
+      kind: "method",
+      title: t("customMethodTitle"),
+      input: true,
+      inputLabel: t("customMethodLabel"),
+      inputValue: $appState.http.method,
+      placeholder: t("customMethodPlaceholder"),
+      confirmLabel: t("apply"),
+      validate: (value) => {
+        const issue = methodTokenIssue(value.name);
+        if (issue === "empty") return t("needHttpMethod");
+        if (issue === "invalid") return t("invalidHttpMethod");
+        return "";
+      },
+    };
+  }
+
   async function onDialogResolve(result) {
     const pending = dialog;
     dialog = null;
@@ -288,6 +314,9 @@
     switch (pending.kind) {
       case "folder":
         await createFolder(pending.parent, result.name);
+        break;
+      case "method":
+        patchHttp({ method: normalizeMethod(result.name) });
         break;
       case "save":
         await saveCurrent({ name: result.name, folder: result.folder }, pending.asNew);
@@ -862,6 +891,7 @@
             sending={$appState.sending}
             canceling={$appState.canceling}
             download={$appState.download}
+            oncustommethod={askCustomMethod}
           />
         {:else}
           <GrpcRequestHead
@@ -973,6 +1003,7 @@
     folders={allFolders}
     savedIndex={$appState.savedIndex}
     environments={$appState.variables.environments}
+    globals={$appState.variables.globals}
     activeEnvironmentId={$appState.variables.activeEnvironmentId}
     busy={$appState.exporting}
     result={exportResult}

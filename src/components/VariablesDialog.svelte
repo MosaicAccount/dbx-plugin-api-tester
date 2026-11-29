@@ -24,6 +24,7 @@
     deleteEnvironment,
     duplicateEnvironment,
     exportVariablesEnvironment,
+    importEnvText,
     importVariablesEnvironment,
     patchVariable,
     removeVariable,
@@ -209,14 +210,22 @@
   }
 
   function applyImported(entry) {
-    // 读不出来与不是 JSON 都归为"不是 Postman 环境文件"：用户能做的动作相同。
-    if (entry?.error || !String(entry?.content || "").trim()) {
+    const content = String(entry?.content || "");
+    // 读不出来时两类文件都归为"导入失败"，用户能做的动作相同。
+    if (entry?.error || !content.trim()) {
       showToast(t("environmentImportInvalid"), "error");
+      return;
+    }
+    // 按内容分流：`.env` 是逐行 KEY=VALUE，不是 JSON；以前只认 JSON，
+    // README 承诺的 .env 导入点了就会报"不是环境文件"。
+    if (!content.trimStart().startsWith("{")) {
+      const envId = importEnvText(content, entry.name);
+      if (envId) scope = envId;
       return;
     }
     let value;
     try {
-      value = JSON.parse(entry.content);
+      value = JSON.parse(content);
     } catch {
       showToast(t("environmentImportInvalid"), "error");
       return;
@@ -495,7 +504,7 @@
     <input
       class="hidden-input"
       type="file"
-      accept=".json,application/json"
+      accept=".json,.env,application/json,text/plain"
       bind:this={fileInput}
       onchange={onFileInput}
       aria-hidden="true"

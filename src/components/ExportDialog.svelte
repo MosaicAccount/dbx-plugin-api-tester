@@ -24,6 +24,7 @@
     folders = [],
     savedIndex = [],
     environments = [],
+    globals = [],
     activeEnvironmentId = "",
     busy = false,
     result = null,
@@ -44,8 +45,15 @@
   let picked = $state({});
   /** 展开的目录；默认全部收起，先看到目录结构和数量，再按需展开。 */
   let opened = $state({});
-  /** 随导出一起写进文档的环境；空串表示不导出环境。 */
-  let environmentId = $state(untrack(() => activeEnvironmentId || ""));
+  /**
+   * 随导出一起写进文档的变量作用域：环境 id、`"global"` 或空串（不导出）。
+   *
+   * 默认选生效环境；没有生效环境但有全局变量时选「全局变量」——只用全局变量的
+   * 用户以前导出的文档里一个变量都没有。
+   */
+  let environmentId = $state(
+    untrack(() => activeEnvironmentId || (globals.some((row) => String(row.name || "").trim()) ? "global" : "")),
+  );
   /** 落盘语法：OpenAPI / Swagger 可选 JSON 或 YAML；Postman 只有 JSON。 */
   let syntax = $state("json");
 
@@ -60,6 +68,8 @@
 
   const environmentItems = $derived([
     { value: "", label: t("noEnvironment") },
+    // 全局变量也是一个可选作用域：与环境互斥，选择哪个就导出哪个。
+    { value: "global", label: t("globals") },
     ...environments.map((env) => ({ value: env.id, label: env.name })),
   ]);
 
