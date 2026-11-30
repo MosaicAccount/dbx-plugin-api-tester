@@ -3083,9 +3083,12 @@ dialog.modal-backdrop::backdrop {
 }
 
 
-/* 固定高度下，空列表也要有内容占位，否则中间是一大块空白框。 */
-.vars-empty {
-  margin: 10px 2px;
+/* 固定高度下，空列表也要有内容占位，否则中间是一大块空白框。
+   选择器必须带上 .modal：`.modal p` 的优先级更高，只写 .vars-empty 时
+   margin 会被压成 0，文案就贴在表头下面。留出一行以上的上下空隙，
+   让这块边框看起来是一个「空表格」而不是一句贴边注释。 */
+.modal p.vars-empty {
+  margin: 28px 2px 32px;
   text-align: center;
 }
 
@@ -3105,6 +3108,26 @@ dialog.modal-backdrop::backdrop {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+/* 导入 / 导出分成两组，中间用竖线隔开；只排格式名时两组看起来像同一排按钮。 */
+.vars-io {
+  gap: 10px;
+}
+
+.vars-io-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vars-io-divider {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  background: var(--border);
 }
 
 /* 不可用的「应用」用灰色平底表示：主色按钮只降透明度时，深色主题下看着还能点。 */
