@@ -33,28 +33,68 @@ const (
 	maxNotices = 50
 )
 
-// Parse 解析一份集合文件，返回规范化的导入计划。
+// Parse 按文档内容自动识别格式。
 func Parse(content, fileName string) (*values.ImportPlan, *apperr.Error) {
+	return ParseWithFormat(content, fileName, "")
+}
+
+// ParseWithFormat 用调用方指定的格式解析；format 为空时自动识别。
+//
+// 取值与 ImportPlan.Format 一致：openapi3 / openapi31 / swagger2 / postman。
+// 前端在导入弹窗里让用户显式选择，选了就按选的解析器走，和文件声明的版本不一致
+// 时给出可操作的错误，而不是悄悄换成别的解析器。
+func ParseWithFormat(content, fileName, format string) (*values.ImportPlan, *apperr.Error) {
 	doc, failure := decodeDocument(content, fileName)
 	if failure != nil {
 		return nil, failure
 	}
 
-	format := detectFormat(doc)
-	switch format {
+	chosen := strings.ToLower(strings.TrimSpace(format))
+	switch chosen {
+	case "":
+		chosen = detectFormat(doc)
+	case "openapi3", "openapi31", "swagger2", "postman":
+		if failure := validateFormatHint(doc, chosen); failure != nil {
+			return nil, failure
+		}
+	default:
+		return nil, apperr.Invalid("Unknown import format %q.", format)
+	}
+
+	switch chosen {
 	case "":
 		return nil, unsupportedFormat(doc)
 	case "openapi3":
-		plan, failure := parseOpenAPI(doc)
-		return finishPlan(plan, failure)
+		return finishPlan(parseOpenAPI(doc))
+	case "openapi31":
+		return finishPlan(parseOpenAPI31(doc))
 	case "swagger2":
-		plan, failure := parseSwagger(doc)
-		return finishPlan(plan, failure)
+		return finishPlan(parseSwagger(doc))
 	case "postman":
 		plan, failure := parsePostman(doc)
 		return finishPlan(plan, failure)
 	}
 	return nil, unsupportedFormat(doc)
+}
+
+// validateFormatHint 确认文件确实属于用户选的格式族，避免用错解析器后报出
+// 一堆莫名其妙的字段错误。
+func validateFormatHint(doc map[string]any, format string) *apperr.Error {
+	switch format {
+	case "openapi3", "openapi31":
+		if _, ok := doc["openapi"]; !ok {
+			return apperr.Invalid("This file is not an OpenAPI document; check the selected format.")
+		}
+	case "swagger2":
+		if _, ok := doc["swagger"]; !ok {
+			return apperr.Invalid("This file is not a Swagger 2.0 document; check the selected format.")
+		}
+	case "postman":
+		if _, ok := doc["item"]; !ok {
+			return apperr.Invalid("This file is not a Postman collection; check the selected format.")
+		}
+	}
+	return nil
 }
 
 // finishPlan 做跨格式的收尾校验：空结果与条数上限都在这里统一拒绝。
@@ -113,6 +153,9 @@ func displayName(fileName string) string {
 func detectFormat(doc map[string]any) string {
 	if value, ok := doc["openapi"]; ok {
 		if openAPIMajorVersion(value) == 3 {
+			if openAPIMinorVersion(value) >= 1 {
+				return "openapi31"
+			}
 			return "openapi3"
 		}
 	}
@@ -156,6 +199,27 @@ func openAPIMajorVersion(value any) int {
 		return 0
 	}
 	return major
+}
+
+// openAPIMinorVersion 取次版本号；解析不出来时按 0 处理。
+func openAPIMinorVersion(value any) int {
+	text := strings.TrimSpace(asStringValue(value))
+	if text == "" {
+		return 0
+	}
+	dot := strings.IndexByte(text, '.')
+	if dot < 0 || dot+1 >= len(text) {
+		return 0
+	}
+	rest := text[dot+1:]
+	if end := strings.IndexFunc(rest, func(r rune) bool { return r == '.' || r == '-' || r == '+' }); end >= 0 {
+		rest = rest[:end]
+	}
+	minor, err := strconv.Atoi(rest)
+	if err != nil {
+		return 0
+	}
+	return minor
 }
 
 func unsupportedFormat(doc map[string]any) *apperr.Error {

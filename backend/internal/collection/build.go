@@ -19,9 +19,9 @@ import (
 func Build(params values.ExportParams) (*values.ExportResult, *apperr.Error) {
 	target := strings.ToLower(strings.TrimSpace(params.Target))
 	switch target {
-	case "openapi3", "swagger2", "postman":
+	case "openapi3", "openapi31", "swagger2", "postman":
 	default:
-		return nil, apperr.Invalid(`Unsupported export target %q; use "openapi3", "swagger2" or "postman".`, params.Target)
+		return nil, apperr.Invalid(`Unsupported export target %q; use "openapi3", "openapi31", "swagger2" or "postman".`, params.Target)
 	}
 	if len(params.Items) == 0 {
 		return nil, apperr.Invalid("There are no requests to export.")
@@ -37,7 +37,7 @@ func Build(params values.ExportParams) (*values.ExportResult, *apperr.Error) {
 	var result *values.ExportResult
 	var failure *apperr.Error
 	switch target {
-	case "openapi3":
+	case "openapi3", "openapi31":
 		result, failure = buildOpenAPI(params, title)
 	case "swagger2":
 		result, failure = buildSwagger2(params, title)
@@ -475,10 +475,18 @@ func swagger2ValueParam(in string, row values.KeyValue) map[string]any {
 }
 
 func buildOpenAPI(params values.ExportParams, title string) (*values.ExportResult, *apperr.Error) {
-	ctx := newParseContext("openapi3", title)
+	// 3.0 与 3.1 共用同一套生成逻辑：两者在本插件能表达的范围内（路径、参数、
+	// JSON/表单正文、servers）写法一致，唯一差别是根文档的版本号。
+	version := "3.0.3"
+	target := "openapi3"
+	if strings.EqualFold(strings.TrimSpace(params.Target), "openapi31") {
+		version = "3.1.0"
+		target = "openapi31"
+	}
+	ctx := newParseContext(target, title)
 	syntax := exportSyntax(params.Syntax)
 	result := &values.ExportResult{
-		Target: "openapi3",
+		Target: target,
 		// OAS 3.0/3.1 §4.3：根文档建议就叫 openapi.json / openapi.yaml。
 		FileName: "openapi." + exportExtension(syntax),
 	}
@@ -525,7 +533,7 @@ func buildOpenAPI(params values.ExportParams, title string) (*values.ExportResul
 	}
 
 	document := map[string]any{
-		"openapi": "3.0.3",
+		"openapi": version,
 		"info":    map[string]any{"title": title, "version": "1.0.0"},
 		"paths":   paths,
 	}
@@ -653,12 +661,14 @@ func buildOpenAPIRequestBody(ctx *parseContext, item values.ExportItem, where st
 		}
 		properties := map[string]any{}
 		for _, row := range http.FormRows {
-			if strings.EqualFold(row.Kind, "file") {
-				ctx.warn("multipartFilesDropped", item.Name, row.Name)
-				continue
-			}
 			name := strings.TrimSpace(row.Name)
 			if name == "" {
+				continue
+			}
+			if strings.EqualFold(row.Kind, "file") {
+				// 文件内容写不进文档，但"这里是个文件"能表达：binary 占位让
+				// 再导入时仍然识别成文件字段，而不是凭空少掉一行。
+				properties[name] = map[string]any{"type": "string", "format": "binary"}
 				continue
 			}
 			properties[name] = map[string]any{"type": "string", "example": row.Value}
@@ -901,18 +911,23 @@ func buildPostmanBody(ctx *parseContext, item values.ExportItem) (map[string]any
 	case "xml":
 		return rawPostmanBody(http.BodyText, "xml")
 	case "form", "multipart":
-		// Postman 的 urlencoded 表达不了 multipart：纯文本字段只能降级，
-		// 再导入时 bodyType 会从 multipart 变成 form，必须让用户知道。
-		if normalizeExportBodyType(http.BodyType) == "multipart" {
-			ctx.warn("multipartDegraded", item.Name, "multipart")
-		}
+		multipart := normalizeExportBodyType(http.BodyType) == "multipart"
 		rows := make([]any, 0, len(http.FormRows))
 		for _, row := range http.FormRows {
+			name := strings.TrimSpace(row.Name)
 			if strings.EqualFold(row.Kind, "file") {
-				ctx.warn("multipartFilesDropped", item.Name, row.Name)
+				if name == "" {
+					name = "file"
+				}
+				if multipart {
+					// formdata 能表达"文件字段"本身（src 为空表示未选择文件），
+					// 再导入时会被识别成文件字段并提示用户补选。
+					rows = append(rows, map[string]any{"key": name, "type": "file", "src": []any{}})
+					continue
+				}
+				ctx.warn("multipartFilesDropped", item.Name, name)
 				continue
 			}
-			name := strings.TrimSpace(row.Name)
 			if name == "" {
 				continue
 			}
@@ -920,6 +935,9 @@ func buildPostmanBody(ctx *parseContext, item values.ExportItem) (map[string]any
 		}
 		if len(rows) == 0 {
 			return nil, false
+		}
+		if multipart {
+			return map[string]any{"mode": "formdata", "formdata": rows}, true
 		}
 		return map[string]any{"mode": "urlencoded", "urlencoded": rows}, true
 	}

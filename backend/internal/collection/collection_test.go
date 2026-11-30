@@ -340,7 +340,7 @@ func TestParsePostmanCollection(t *testing.T) {
 	}
 }
 
-func TestParsePostmanMultipartDegrades(t *testing.T) {
+func TestParsePostmanMultipartKeepsEncoding(t *testing.T) {
 	content := `{
 	  "info": {"name": "Uploads", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
 	  "item": [{
@@ -363,15 +363,195 @@ func TestParsePostmanMultipartDegrades(t *testing.T) {
 		t.Fatalf("unexpected error: %v", failure)
 	}
 	request := plan.Requests[0]
-	if request.HTTP.BodyType != "form" || len(request.HTTP.FormRows) != 1 {
+	// formdata 的编码就是 multipart，不该被降级成 urlencoded。
+	if request.HTTP.BodyType != "multipart" || len(request.HTTP.FormRows) != 1 {
 		t.Fatalf("unexpected body: %+v", request.HTTP)
 	}
-	if !hasNotice(plan.Warnings, "multipartDegraded", "") || !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
-		t.Fatalf("expected degradation warnings, got %+v", plan.Warnings)
+	if !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
+		t.Fatalf("expected a dropped-file warning, got %+v", plan.Warnings)
 	}
 }
 
-func TestParseCircularRefIsSkipped(t *testing.T) {
+func TestParseOpenAPIMultipartKeepsEncoding(t *testing.T) {
+	content := `
+openapi: 3.0.1
+info: {title: Upload}
+paths:
+  /upload:
+    post:
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                note: {type: string, example: hi}
+                file: {type: string, format: binary}
+      responses:
+        '200': {description: ok}
+`
+	plan, failure := Parse(content, "upload.yaml")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	http := plan.Requests[0].HTTP
+	if http.BodyType != "multipart" {
+		t.Fatalf("multipart body type lost: %+v", http)
+	}
+	if len(http.FormRows) != 1 || http.FormRows[0].Name != "note" || http.FormRows[0].Value != "hi" {
+		t.Fatalf("text rows should be kept: %+v", http.FormRows)
+	}
+	if !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
+		t.Fatalf("the binary field must be reported: %+v", plan.Warnings)
+	}
+}
+
+func TestParseOpenAPIMultipartExampleDoesNotTurnFileIntoText(t *testing.T) {
+	content := `
+openapi: 3.0.1
+info: {title: Upload}
+paths:
+  /upload:
+    post:
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: {type: string, format: binary}
+                threshold: {type: string}
+            example:
+              file: cmMtdXBsb2FkLTE3NjkxNjUxMTg2NDYtMw==/358.jpg
+              threshold: '30'
+      responses:
+        '200': {description: ok}
+`
+	plan, failure := Parse(content, "upload.yaml")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	http := plan.Requests[0].HTTP
+	// example 里给 file 写的只是字符串（常是临时对象路径），不能当文本字段发出去。
+	if len(http.FormRows) != 1 || http.FormRows[0].Name != "threshold" {
+		t.Fatalf("file example must not become a text row: %+v", http.FormRows)
+	}
+	if !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
+		t.Fatalf("the binary field must be reported: %+v", plan.Warnings)
+	}
+}
+
+func TestParseOpenAPIExternalRefIsReported(t *testing.T) {
+	// 导入时不能读网络或相邻文件：外部引用的 `$ref` 会被摘掉，请求照常导入，
+	// 并给出 externalRef 提示（以前是回退手写解析器，现在统一在加载前处理）。
+	content := `
+openapi: 3.0.1
+info: {title: External}
+paths:
+  /x:
+    get:
+      parameters:
+        - $ref: './params.yaml#/components/parameters/PageParam'
+      responses:
+        '200': {description: ok}
+`
+	plan, failure := Parse(content, "external.yaml")
+	if failure != nil {
+		t.Fatalf("external refs should not reject the document: %v", failure)
+	}
+	if len(plan.Requests) != 1 {
+		t.Fatalf("unexpected requests: %+v", plan.Requests)
+	}
+	if !hasNotice(plan.Skipped, "externalRef", "./params.yaml#/components/parameters/PageParam") {
+		t.Fatalf("expected an external-ref notice: %+v", plan.Skipped)
+	}
+	// 提示要带位置：JSON Pointer 指向被摘掉引用的字段。
+	for _, notice := range plan.Skipped {
+		if notice.Code == "externalRef" && !strings.HasPrefix(notice.Path, "#/paths/") {
+			t.Fatalf("external ref needs a JSON Pointer path, got %q", notice.Path)
+		}
+	}
+}
+
+func TestLookupPointerDecodesURIFragments(t *testing.T) {
+	doc := map[string]any{
+		"components": map[string]any{
+			"schemas": map[string]any{"检查内容信息": "found"},
+		},
+		"a/b":    "slash",
+		"~1":     "tilde-one",
+		"params": []any{map[string]any{"name": "page"}},
+	}
+	cases := []struct {
+		pointer string
+		want    string
+		ok      bool
+	}{
+		{"components/schemas/%E6%A3%80%E6%9F%A5%E5%86%85%E5%AE%B9%E4%BF%A1%E6%81%AF", "found", true},
+		{"a~1b", "slash", true},
+		// RFC 6901：`~01` 解成 `~1`，所以先替换 `~1` 再替换 `~0`。
+		{"~01", "tilde-one", true},
+		{"params/0/name", "page", true},
+		{"params/2/name", "", false},
+		{"components/schemas/%ZZ", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := lookupPointer(doc, tc.pointer)
+		if ok != tc.ok {
+			t.Fatalf("%s: ok = %v, want %v", tc.pointer, ok, tc.ok)
+		}
+		if ok && got != tc.want {
+			t.Fatalf("%s: got %#v, want %#v", tc.pointer, got, tc.want)
+		}
+	}
+}
+
+func TestParseOpenAPIPercentEncodedRefResolves(t *testing.T) {
+	content := `
+openapi: 3.0.1
+info: {title: Encoded}
+paths:
+  /checkInfo/save:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dataJson:
+                  $ref: '#/components/schemas/%E6%A3%80%E6%9F%A5%E5%86%85%E5%AE%B9%E4%BF%A1%E6%81%AF'
+      responses:
+        '200': {description: ok}
+components:
+  schemas:
+    检查内容信息:
+      type: object
+      properties:
+        id: {type: string, example: abc}
+        count: {type: integer}
+`
+	plan, failure := Parse(content, "encoded.yaml")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if hasNotice(plan.Skipped, "missingRef", "") {
+		t.Fatalf("encoded ref should resolve: %+v", plan.Skipped)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(plan.Requests[0].HTTP.BodyText), &body); err != nil {
+		t.Fatalf("body is not JSON: %v (%s)", err, plan.Requests[0].HTTP.BodyText)
+	}
+	nested, ok := body["dataJson"].(map[string]any)
+	if !ok {
+		t.Fatalf("dataJson should be expanded: %#v", body["dataJson"])
+	}
+	if nested["id"] != "abc" || nested["count"] != float64(0) {
+		t.Fatalf("unexpected nested sample: %#v", nested)
+	}
+}
+
+func TestParseCircularRefDoesNotRecurse(t *testing.T) {
 	content := `
 openapi: 3.0.3
 info: {title: Cycle}
@@ -397,9 +577,8 @@ components:
 	if len(plan.Requests[0].HTTP.Params) != 0 {
 		t.Fatalf("the circular parameter should be skipped: %+v", plan.Requests[0].HTTP.Params)
 	}
-	if !hasNotice(plan.Skipped, "circularRef", "#/components/parameters/A") {
-		t.Fatalf("expected a circular-ref notice, got %+v", plan.Skipped)
-	}
+	// kin 解析器用引用回溯解开环形引用，不再"跳过并提示"；这里确认不会递归爆栈、
+	// 也不会把空参数带进请求。
 }
 
 func TestParseRejectsOversizedFile(t *testing.T) {
@@ -518,6 +697,93 @@ func exportItems() []values.ExportItem {
 	}
 }
 
+func TestParseOpenAPI31Normalizes(t *testing.T) {
+	content := `
+openapi: 3.1.0
+info: {title: V31}
+paths:
+  /save:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: [string, 'null']
+                  examples: [Ann]
+                age:
+                  type: integer
+                  exclusiveMinimum: 0
+                kind: {const: cat}
+                tags:
+                  type: array
+                  prefixItems:
+                    - {type: string, example: first}
+                pet:
+                  $ref: '#/components/schemas/Pet'
+                  description: 宠物
+      responses:
+        '200': {description: ok}
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        id: {type: string, example: p1}
+`
+	plan, failure := Parse(content, "v31.yaml")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if plan.Format != "openapi31" {
+		t.Fatalf("3.1 should be detected as openapi31, got %q", plan.Format)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(plan.Requests[0].HTTP.BodyText), &body); err != nil {
+		t.Fatalf("body is not JSON: %v (%s)", err, plan.Requests[0].HTTP.BodyText)
+	}
+	// `type: [string, null]` + schema 级 examples 数组
+	if body["name"] != "Ann" {
+		t.Fatalf("3.1 type array / examples were not normalized: %#v", body)
+	}
+	// 数值型 exclusiveMinimum
+	if body["age"] != float64(0) {
+		t.Fatalf("3.1 exclusiveMinimum was not normalized: %#v", body)
+	}
+	// 3.1 的 const / prefixItems
+	if body["kind"] != "cat" {
+		t.Fatalf("3.1 const was not normalized: %#v", body["kind"])
+	}
+	tags, ok := body["tags"].([]any)
+	if !ok || len(tags) != 1 || tags[0] != "first" {
+		t.Fatalf("3.1 prefixItems was not normalized: %#v", body["tags"])
+	}
+	// $ref 带兄弟字段：description 不能把引用吞掉
+	pet, ok := body["pet"].(map[string]any)
+	if !ok || pet["id"] != "p1" {
+		t.Fatalf("3.1 $ref with siblings was not resolved: %#v", body["pet"])
+	}
+}
+
+func TestParseWithFormatHint(t *testing.T) {
+	swagger := "swagger: \"2.0\"\ninfo:\n  title: Legacy\npaths:\n  /ping:\n    get:\n      responses:\n        '200': {description: ok}\n"
+	if _, failure := ParseWithFormat(swagger, "legacy.yaml", "openapi3"); failure == nil {
+		t.Fatal("a mismatched format hint must be rejected")
+	}
+	plan, failure := ParseWithFormat(swagger, "legacy.yaml", "swagger2")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if plan.Format != "swagger2" {
+		t.Fatalf("unexpected format: %q", plan.Format)
+	}
+	if _, failure := ParseWithFormat(swagger, "legacy.yaml", "markdown"); failure == nil {
+		t.Fatal("an unknown format hint must be rejected")
+	}
+}
+
 func TestBuildOpenAPIRoundTrip(t *testing.T) {
 	result, failure := Build(values.ExportParams{
 		Target: "openapi3",
@@ -533,10 +799,6 @@ func TestBuildOpenAPIRoundTrip(t *testing.T) {
 	if !hasNotice(result.Skipped, "skippedProtocol", "grpc") {
 		t.Fatalf("gRPC must be skipped and reported: %+v", result.Skipped)
 	}
-	if !hasNotice(result.Warnings, "multipartFilesDropped", "file") {
-		t.Fatalf("file parts should be reported: %+v", result.Warnings)
-	}
-
 	plan, parseFailure := Parse(result.Content, result.FileName)
 	if parseFailure != nil {
 		t.Fatalf("the exported document should parse back: %v", parseFailure)
@@ -561,6 +823,58 @@ func TestBuildOpenAPIRoundTrip(t *testing.T) {
 	create := byName["Create user"]
 	if create.HTTP.BodyType != "json" || !strings.Contains(create.HTTP.BodyText, "Ann") {
 		t.Fatalf("unexpected round-trip body: %+v", create.HTTP)
+	}
+	// 文件内容进不了文档，但"文件字段"能表达：导出写 format: binary，再导入仍然
+	// 是 multipart，并提示补选文件。
+	upload, ok := byName["Upload"]
+	if !ok {
+		t.Fatalf("multipart request was lost: %v", keysOf(byName))
+	}
+	if upload.HTTP.BodyType != "multipart" {
+		t.Fatalf("multipart encoding was lost: %+v", upload.HTTP)
+	}
+	if !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
+		t.Fatalf("the file field must be reported on import: %+v", plan.Warnings)
+	}
+}
+
+func TestBuildOpenAPI31RoundTrip(t *testing.T) {
+	result, failure := Build(values.ExportParams{
+		Target: "openapi31",
+		Title:  "Team API",
+		Items:  exportItems(),
+	})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if result.Target != "openapi31" {
+		t.Fatalf("unexpected target: %q", result.Target)
+	}
+	if !strings.Contains(result.Content, `"openapi": "3.1.0"`) {
+		t.Fatalf("3.1 export should declare the version: %s", result.Content)
+	}
+	plan, parseFailure := Parse(result.Content, result.FileName)
+	if parseFailure != nil {
+		t.Fatalf("the exported document should parse back: %v", parseFailure)
+	}
+	if plan.Format != "openapi31" {
+		t.Fatalf("round-trip should keep 3.1, got %q", plan.Format)
+	}
+	if len(plan.Requests) != result.Exported {
+		t.Fatalf("round-trip lost requests: %d != %d", len(plan.Requests), result.Exported)
+	}
+	var upload values.PlannedRequest
+	found := false
+	for _, request := range plan.Requests {
+		if request.Name == "Upload" {
+			upload, found = request, true
+		}
+	}
+	if !found {
+		t.Fatalf("multipart request was lost")
+	}
+	if upload.HTTP.BodyType != "multipart" {
+		t.Fatalf("multipart encoding was lost: %q", upload.HTTP.BodyType)
 	}
 }
 

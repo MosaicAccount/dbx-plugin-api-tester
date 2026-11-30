@@ -52,7 +52,8 @@ test("提示码：后端会返回的 code 都有文案映射，未知 code 有�
     "unsupportedAuth",
     "unsupportedBody",
     "unsupportedHeaders",
-    "multipartDegraded",
+    "refsUnresolved",
+    "webhooksIgnored",
     "multipartFilesDropped",
     "folderVariablesIgnored",
     "missingCollectionVariable",
@@ -71,7 +72,7 @@ test("提示码：后端会返回的 code 都有文案映射，未知 code 有�
 });
 
 test("格式标签：三种来源都有自己的文案键", () => {
-  assert.deepEqual(Object.keys(COLLECTION_FORMAT_KEYS).sort(), ["openapi3", "postman", "swagger2"]);
+  assert.deepEqual(Object.keys(COLLECTION_FORMAT_KEYS).sort(), ["openapi3", "openapi31", "postman", "swagger2"]);
 });
 
 // ---------------------------------------------------------------- 变量高亮

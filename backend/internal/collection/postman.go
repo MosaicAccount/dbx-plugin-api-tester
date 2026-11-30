@@ -355,10 +355,9 @@ func (c *parseContext) applyPostmanBody(value any, http *values.HTTPRequest, whe
 		http.BodyType = "form"
 		http.FormRows = postmanFormRows(asSlice(body["urlencoded"]), c, where, false)
 	case "formdata":
-		// formdata 里的文件无法写进快照：文本字段照常导入，文件字段报告后跳过。
-		http.BodyType = "form"
+		// formdata 本来编码就是 multipart：文本字段照常导入，文件字段报告后跳过。
+		http.BodyType = "multipart"
 		http.FormRows = postmanFormRows(asSlice(body["formdata"]), c, where, true)
-		c.warn("multipartDegraded", where, "formdata")
 	case "file":
 		c.warn("unsupportedBody", where, "file")
 	case "graphql":

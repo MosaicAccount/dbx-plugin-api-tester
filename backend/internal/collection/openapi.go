@@ -87,20 +87,44 @@ func (r *refResolver) deref(node map[string]any, seen map[string]bool) (map[stri
 }
 
 // lookupPointer 解析 JSON Pointer（已去掉开头的 `#/`）。
+//
+// 每一段先当 URI fragment 做 percent-decode，再按 RFC 6901 还原 `~1` / `~0`：
+// 导出工具经常把中文 key 写成 `%E6%A3%80...`，按原文查表会全部落空。
+// 顺序不能反：`~01` 必须解成 `~1`，所以 `~1` 先替换、`~0` 后替换。
 func lookupPointer(doc map[string]any, pointer string) (any, bool) {
 	var current any = doc
 	for _, raw := range strings.Split(pointer, "/") {
-		part := strings.ReplaceAll(strings.ReplaceAll(raw, "~1", "/"), "~0", "~")
-		mapping, ok := current.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		current, ok = mapping[part]
-		if !ok {
+		part := decodePointerToken(raw)
+		switch node := current.(type) {
+		case map[string]any:
+			value, ok := node[part]
+			if !ok {
+				return nil, false
+			}
+			current = value
+		case []any:
+			// `#/paths/~1x/get/parameters/0` 这类按下标取元素的引用。
+			index, err := strconv.Atoi(part)
+			if err != nil || index < 0 || index >= len(node) {
+				return nil, false
+			}
+			current = node[index]
+		default:
 			return nil, false
 		}
 	}
 	return current, true
+}
+
+// decodePointerToken 把 JSON Pointer 的一段还原成对象里的 key。
+//
+// 非法 percent 转义（例如字面量 `%ZZ`）按原样处理，不因为一个坏转义把整条引用判死。
+func decodePointerToken(raw string) string {
+	part := raw
+	if decoded, err := url.PathUnescape(part); err == nil {
+		part = decoded
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
 }
 
 // ---------------------------------------------------------------------------
@@ -615,27 +639,6 @@ func openAPISchemes(doc map[string]any) map[string]authScheme {
 	return schemes
 }
 
-func swaggerSchemes(doc map[string]any) map[string]authScheme {
-	raw := asMap(doc["securityDefinitions"])
-	schemes := make(map[string]authScheme, len(raw))
-	for name, value := range raw {
-		mapping := asMap(value)
-		switch strings.ToLower(asString(mapping["type"])) {
-		case "basic":
-			schemes[name] = authScheme{Kind: "basic"}
-		case "apikey":
-			in := strings.ToLower(asString(mapping["in"]))
-			if in == "" {
-				in = "header"
-			}
-			schemes[name] = authScheme{Kind: "apiKey", Name: asString(mapping["name"]), In: in}
-		default:
-			schemes[name] = authScheme{Kind: "unsupported", Detail: asString(mapping["type"])}
-		}
-	}
-	return schemes
-}
-
 // ---------------------------------------------------------------------------
 // 请求体
 // ---------------------------------------------------------------------------
@@ -802,40 +805,68 @@ func sampleXML(name string, value any) string {
 	return "<" + name + ">" + xmlEscaper.Replace(sampleText(value)) + "</" + name + ">"
 }
 
-// formRows 从示例或 schema 属性生成表单行；文件字段单独返回，由调用方报告。
-func (r *refResolver) formRows(media map[string]any, ctx *parseContext, where string) ([]values.FormRow, bool) {
+// formRows 把表单正文翻译成快照里的文本行，并返回被跳过的文件字段名。
+//
+// 文件内容无法写进集合文件，逐个返回字段名让调用方提示用户手动选择，
+// 而不是只报一句"有文件被丢弃"。
+func (r *refResolver) formRows(media map[string]any, ctx *parseContext, where string) ([]values.FormRow, []string) {
 	rows := make([]values.FormRow, 0, 4)
+	files := make([]string, 0, 2)
+
+	// schema 只解一次：media 级 example 分支也要用它判断哪些字段是文件。
+	// 解析失败先记着不报，带 example 的表单以前不看 schema，不该平白多一条提示。
+	schema, notice := r.deref(asMap(media["schema"]), map[string]bool{})
+	properties := asMap(schema["properties"])
+	isFile := func(name string) bool {
+		property := asMap(properties[name])
+		if property == nil {
+			return false
+		}
+		// 属性本身也可能写成 `$ref`；这里只是探测，失败留给示例生成阶段报告。
+		if resolved, refNotice := r.deref(property, map[string]bool{}); refNotice == nil {
+			property = resolved
+		}
+		format := strings.ToLower(asString(property["format"]))
+		typ := strings.ToLower(asString(property["type"]))
+		// 3.1 用 contentMediaType 表达二进制上传，不再依赖 format: binary。
+		contentMediaType := strings.ToLower(asString(property["contentMediaType"]))
+		return format == "binary" || format == "byte" || typ == "file" ||
+			strings.Contains(contentMediaType, "octet-stream")
+	}
+
 	if example := asMap(media["example"]); len(example) > 0 {
+		// example 里给 binary 字段写的也只是字符串（常是临时对象路径），
+		// 当文本行发出去会变成普通字段，所以照样按"文件已跳过"处理。
 		for _, name := range sortedKeys(example) {
+			if isFile(name) {
+				files = append(files, name)
+				continue
+			}
 			rows = append(rows, values.FormRow{Kind: "text", Name: name, Value: sampleText(example[name])})
 		}
-		return rows, false
+		return rows, files
 	}
-	schema, notice := r.deref(asMap(media["schema"]), map[string]bool{})
-	if notice != nil {
-		ctx.skip(notice.Code, where+".requestBody.schema", notice.Detail)
-		return rows, false
+	if schema == nil || properties == nil {
+		if notice != nil {
+			ctx.skip(notice.Code, where+".requestBody.schema", notice.Detail)
+		}
+		return rows, files
 	}
-	properties := asMap(schema["properties"])
-	hasFile := false
 	for index, name := range sortedKeys(properties) {
 		if index >= maxSampleProps {
 			break
 		}
-		property := asMap(properties[name])
-		format := strings.ToLower(asString(property["format"]))
-		typ := strings.ToLower(asString(property["type"]))
-		if format == "binary" || format == "byte" || typ == "file" {
-			hasFile = true
+		if isFile(name) {
+			files = append(files, name)
 			continue
 		}
 		rows = append(rows, values.FormRow{
 			Kind:  "text",
 			Name:  name,
-			Value: sampleText(r.sample(property, 0, map[string]bool{})),
+			Value: sampleText(r.sample(asMap(properties[name]), 0, map[string]bool{})),
 		})
 	}
-	return rows, hasFile
+	return rows, files
 }
 
 // clampBody 限制单个示例正文的大小，避免一个巨大 schema 撑爆预览。
@@ -853,7 +884,19 @@ func clampBody(value string) string {
 // ---------------------------------------------------------------------------
 
 func parseOpenAPI(doc map[string]any) (*values.ImportPlan, *apperr.Error) {
-	ctx := newParseContext("openapi3", collectionTitle(doc, "OpenAPI"))
+	return parseOpenAPIWithFormat(doc, "openapi3")
+}
+
+// parseOpenAPIWithFormat 解析 OpenAPI 3.x；3.0 与 3.1 共用同一实现，
+// 3.1 只在入口处把新写法降级成 3.0 等价形式。
+func parseOpenAPIWithFormat(doc map[string]any, format string) (*values.ImportPlan, *apperr.Error) {
+	ctx := newParseContext(format, collectionTitle(doc, "OpenAPI"))
+	reportExternalRefs(ctx, doc)
+	// webhooks 是"API 服务端回调"，不是客户端能主动发的请求：只提示，不导入。
+	webhooks := asMap(doc["webhooks"])
+	if len(webhooks) > 0 {
+		ctx.warn("webhooksIgnored", "webhooks", "")
+	}
 	resolver := &refResolver{doc: doc, ctx: ctx}
 	rootBase := resolver.openAPIServerBase(asSlice(doc["servers"]), ctx, "servers")
 	ctx.plan.BaseURL = rootBase
@@ -863,6 +906,10 @@ func parseOpenAPI(doc map[string]any) (*values.ImportPlan, *apperr.Error) {
 
 	paths := asMap(doc["paths"])
 	if len(paths) == 0 {
+		if len(webhooks) > 0 {
+			// 3.1 允许只有 webhooks 的文档：这不是坏文件，而是没有可导入的请求。
+			return nil, apperr.Invalid("This document only defines webhooks, which are callbacks sent by the API; there are no requests to import.")
+		}
 		return nil, invalidNoPaths("OpenAPI")
 	}
 	securitySchemes := openAPISchemes(doc)
@@ -1036,14 +1083,12 @@ func (r *refResolver) applyOpenAPIRequestBody(ctx *parseContext, operation map[s
 		rows, _ := r.formRows(media, ctx, where)
 		http.FormRows = rows
 	case base == "multipart/form-data":
-		// 文件上传无法用一次 HTTP 请求的快照表达：降级成 urlencoded 文本字段，
-		// 并在预览里说明，用户需要自己改回 multipart 并挂文件。
-		http.BodyType = "form"
-		rows, hasFile := r.formRows(media, ctx, where)
+		// multipart 编码本身能保留，只有文件内容进不了集合文件。
+		http.BodyType = "multipart"
+		rows, files := r.formRows(media, ctx, where)
 		http.FormRows = rows
-		ctx.warn("multipartDegraded", where, mediaType)
-		if hasFile {
-			ctx.warn("multipartFilesDropped", where, mediaType)
+		for _, name := range files {
+			ctx.warn("multipartFilesDropped", where, name)
 		}
 	case strings.HasPrefix(base, "text/"):
 		http.BodyType = "text"
@@ -1060,227 +1105,6 @@ func (r *refResolver) applyOpenAPIRequestBody(ctx *parseContext, operation map[s
 func isJSONMedia(mediaType string) bool {
 	base := mediaTypeBase(mediaType)
 	return base == "application/json" || strings.HasSuffix(base, "+json")
-}
-
-// ---------------------------------------------------------------------------
-// Swagger 2.0
-// ---------------------------------------------------------------------------
-
-func parseSwagger(doc map[string]any) (*values.ImportPlan, *apperr.Error) {
-	ctx := newParseContext("swagger2", collectionTitle(doc, "Swagger"))
-	resolver := &refResolver{doc: doc, ctx: ctx}
-	base := swaggerBaseURL(doc)
-	ctx.plan.BaseURL = base
-	reportServerBase(ctx, base, "host")
-	ctx.plan.Variables = importExtensionVariables(doc["x-dbx-variables"])
-	paths := asMap(doc["paths"])
-	if len(paths) == 0 {
-		return nil, invalidNoPaths("Swagger")
-	}
-	securitySchemes := swaggerSchemes(doc)
-	globalSecurity := asSlice(doc["security"])
-	globalConsumes := stringList(doc["consumes"])
-
-	for _, path := range sortedKeys(paths) {
-		item := asMap(paths[path])
-		if item == nil {
-			continue
-		}
-		shared := resolver.parameters(asSlice(item["parameters"]), ctx, path)
-		for _, method := range openAPIHTTPMethods {
-			operation := asMap(item[method])
-			if operation == nil {
-				continue
-			}
-			resolver.addSwaggerOperation(ctx, base, path, method, operation, shared, globalSecurity, securitySchemes, globalConsumes)
-		}
-	}
-	if ctx.failure != nil {
-		return nil, ctx.failure
-	}
-	return ctx.plan, nil
-}
-
-func swaggerBaseURL(doc map[string]any) string {
-	// 我们自己的导出会用它保存"变量形式的基础地址"（Swagger 2 的 host 表达不了）。
-	if server := strings.TrimSpace(asString(doc["x-dbx-server"])); server != "" {
-		return server
-	}
-	scheme := "https"
-	if schemes := stringList(doc["schemes"]); len(schemes) > 0 {
-		scheme = strings.ToLower(schemes[0])
-	}
-	host := strings.TrimSpace(asString(doc["host"]))
-	basePath := strings.TrimSpace(asString(doc["basePath"]))
-	if basePath != "" && !strings.HasPrefix(basePath, "/") {
-		basePath = "/" + basePath
-	}
-	basePath = strings.TrimRight(basePath, "/")
-	if host == "" {
-		return basePath
-	}
-	return scheme + "://" + host + basePath
-}
-
-func (r *refResolver) addSwaggerOperation(
-	ctx *parseContext,
-	base, path, method string,
-	operation map[string]any,
-	shared []apiParameter,
-	globalSecurity []any,
-	securitySchemes map[string]authScheme,
-	globalConsumes []string,
-) {
-	http := &values.HTTPRequest{Method: strings.ToUpper(method), BodyType: "none"}
-	params := mergeParameters(shared, r.parameters(asSlice(operation["parameters"]), ctx, path+"."+method))
-	http.URL = joinRequestURL(base, applyParameters(http, params, path))
-
-	security := asSlice(operation["security"])
-	if security == nil {
-		security = globalSecurity
-	}
-	applySecurity(http, security, securitySchemes, ctx, path+"."+method)
-
-	consumes := stringList(operation["consumes"])
-	if len(consumes) == 0 {
-		consumes = globalConsumes
-	}
-	r.applySwaggerBody(ctx, params, consumes, http, path+"."+method)
-
-	folder := ""
-	if tags := asSlice(operation["tags"]); len(tags) > 0 {
-		folder = ctx.addFolder(asString(tags[0]))
-	}
-	ctx.addRequest(values.PlannedRequest{
-		Name: requestDisplayName(
-			asString(operation["summary"]),
-			asString(operation["operationId"]),
-			method,
-			path,
-		),
-		Folder:   folder,
-		Protocol: "http",
-		HTTP:     http,
-	})
-}
-
-func (r *refResolver) applySwaggerBody(ctx *parseContext, params []apiParameter, consumes []string, http *values.HTTPRequest, where string) {
-	contentType := "application/json"
-	if len(consumes) > 0 {
-		contentType = consumes[0]
-	}
-	formMedia := isFormMediaType(contentType)
-
-	// Swagger 2 既可能用 body 参数（JSON / XML），也可能用 formData 参数（表单）。
-	// 两者同时出现、consumes 又是表单类型时，真正能发出去的是 formData：以前
-	// 先写 bodyText 再用表单覆盖 BodyType，JSON 正文残留在快照里被当成表单发出去。
-	var bodyParam *apiParameter
-	formRows := make([]values.FormRow, 0, 4)
-	hasForm := false
-	for index := range params {
-		param := params[index]
-		switch param.In {
-		case "body":
-			bodyParam = &params[index]
-		case "formdata":
-			hasForm = true
-			// Swagger 2.0 把类型写在参数上（type: file），不是 schema 里。
-			if param.Type == "file" {
-				ctx.warn("multipartFilesDropped", where, param.Name)
-				continue
-			}
-			formRows = append(formRows, values.FormRow{Kind: "text", Name: param.Name, Value: param.Example})
-		}
-	}
-
-	if hasForm && formMedia {
-		if bodyParam != nil {
-			ctx.warn("bodyIgnored", where, bodyParam.Name)
-		}
-		http.BodyType = "form"
-		http.BodyText = ""
-		http.FormRows = formRows
-		if mediaTypeBase(contentType) == "multipart/form-data" {
-			ctx.warn("multipartDegraded", where, contentType)
-		}
-		return
-	}
-
-	if bodyParam != nil {
-		http.BodyType = bodyTypeForContentType(contentType)
-		switch {
-		case bodyParam.HasExample:
-			http.BodyText = clampBody(swaggerBodyExample(bodyParam.ExampleValue, http.BodyType))
-		case http.BodyType == "json":
-			sample := r.sample(bodyParam.Schema, 0, map[string]bool{})
-			if sample == nil {
-				http.BodyText = "{}"
-			} else {
-				http.BodyText = clampBody(prettyJSON(sample, "{}"))
-			}
-		default:
-			http.BodyText = clampBody(sampleText(r.sample(bodyParam.Schema, 0, map[string]bool{})))
-		}
-	}
-	if !hasForm {
-		return
-	}
-	if http.BodyType == "none" {
-		http.BodyType = "form"
-	}
-	http.FormRows = formRows
-	if mediaTypeBase(contentType) == "multipart/form-data" {
-		ctx.warn("multipartDegraded", where, contentType)
-	}
-}
-
-// swaggerBodyExample 把参数上的示例值转成正文文本。
-//
-// 我们自己的导出对 JSON body 写的是结构化值（对象/数组/数字/布尔/null），对文本类
-// body 写的是正文原文；两种形式都要能还原成"可以直接发送的正文"。
-func swaggerBodyExample(value any, bodyType string) string {
-	if bodyType == "json" {
-		return prettyJSON(value, "{}")
-	}
-	return sampleText(value)
-}
-
-func bodyTypeForContentType(contentType string) string {
-	base := mediaTypeBase(contentType)
-	switch {
-	case isJSONMedia(base):
-		return "json"
-	case isFormMediaType(base):
-		return "form"
-	case strings.HasPrefix(base, "text/"):
-		return "text"
-	case strings.Contains(base, "xml"):
-		return "xml"
-	}
-	return "none"
-}
-
-// isFormMediaType 判断 media type 是否由表单参数表达（urlencoded / multipart）。
-func isFormMediaType(value string) bool {
-	base := mediaTypeBase(value)
-	return base == "application/x-www-form-urlencoded" || base == "multipart/form-data"
-}
-
-func stringList(value any) []string {
-	if single := strings.TrimSpace(asString(value)); single != "" {
-		return []string{single}
-	}
-	raw := asSlice(value)
-	if raw == nil {
-		return nil
-	}
-	out := make([]string, 0, len(raw))
-	for _, entry := range raw {
-		if text := strings.TrimSpace(asString(entry)); text != "" {
-			out = append(out, text)
-		}
-	}
-	return out
 }
 
 // basicAuthValue 把用户名密码编成 `Basic` 头；凭据里带模板时不编码：
@@ -1301,6 +1125,8 @@ func ensureQueryParam(http *values.HTTPRequest, name, value string) {
 	}
 	http.Params = append(http.Params, values.KeyValue{Name: name, Value: value})
 }
+
+// normalizeMethod 判断方法能否写进 OpenAPI path item。
 
 // normalizeMethod 判断方法能否写进 OpenAPI path item。
 func openAPIPathMethods() map[string]bool {

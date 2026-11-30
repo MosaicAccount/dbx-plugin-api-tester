@@ -1241,12 +1241,13 @@ export const COLLECTION_NOTICE_KEYS = {
   externalRef: "noticeExternalRef",
   circularRef: "noticeCircularRef",
   missingRef: "noticeMissingRef",
+  refsUnresolved: "noticeRefsUnresolved",
+  webhooksIgnored: "noticeWebhooksIgnored",
   missingServer: "noticeMissingServer",
   authPlaceholder: "noticeAuthPlaceholder",
   unsupportedAuth: "noticeUnsupportedAuth",
   unsupportedBody: "noticeUnsupportedBody",
   unsupportedHeaders: "noticeUnsupportedHeaders",
-  multipartDegraded: "noticeMultipartDegraded",
   multipartFilesDropped: "noticeMultipartFilesDropped",
   folderVariablesIgnored: "noticeFolderVariablesIgnored",
   missingCollectionVariable: "noticeMissingCollectionVariable",
@@ -1266,6 +1267,7 @@ export const COLLECTION_NOTICE_KEYS = {
 /** 集合格式到文案键的映射，供预览面板显示本地化名称。 */
 export const COLLECTION_FORMAT_KEYS = {
   openapi3: "formatOpenAPI",
+  openapi31: "formatOpenAPI31",
   swagger2: "formatSwagger",
   postman: "formatPostman",
 };

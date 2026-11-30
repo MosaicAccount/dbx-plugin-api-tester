@@ -3,6 +3,7 @@ package collection
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -868,7 +869,7 @@ paths:
 
 // ---------------------------------------------------------------- P2-06 / P2-07 / P2-08
 
-func TestPostmanMultipartExportDegradesWithWarning(t *testing.T) {
+func TestPostmanMultipartExportKeepsFormData(t *testing.T) {
 	items := []values.ExportItem{{
 		Name:     "Upload",
 		Protocol: "http",
@@ -883,15 +884,15 @@ func TestPostmanMultipartExportDegradesWithWarning(t *testing.T) {
 	if failure != nil {
 		t.Fatalf("unexpected error: %v", failure)
 	}
-	// 原 bug：multipart 被静默改成 urlencoded，没有任何提示。
-	if !hasNotice(result.Warnings, "multipartDegraded", "multipart") {
-		t.Fatalf("degraded multipart must warn: %+v", result.Warnings)
+	if !strings.Contains(result.Content, "\"mode\": \"formdata\"") {
+		t.Fatalf("multipart should be written as formdata: %s", result.Content)
 	}
 	plan, parseFailure := Parse(result.Content, result.FileName)
 	if parseFailure != nil {
 		t.Fatalf("unexpected parse error: %v", parseFailure)
 	}
-	if plan.Requests[0].HTTP.BodyType != "form" {
+	// 往返后编码保持 multipart；文件内容进不了 JSON，导入时提示补选。
+	if plan.Requests[0].HTTP.BodyType != "multipart" {
 		t.Fatalf("unexpected round-trip body type: %q", plan.Requests[0].HTTP.BodyType)
 	}
 }
@@ -973,4 +974,194 @@ func jsonEqual(left, right any) bool {
 		return false
 	}
 	return string(leftJSON) == string(rightJSON)
+}
+
+// ---------------------------------------------------------------- 回归 fixture
+
+// 这份样例来自真实导出：中文 schema 名、percent-encoded 的 $ref、multipart 文件字段。
+// 只保留两条接口并换掉 host，用来防止"编码引用解析不了"和"multipart 降级"回归。
+func TestEncodedRefFixtureImports(t *testing.T) {
+	raw, err := os.ReadFile("testdata/encoded-refs.openapi.json")
+	if err != nil {
+		t.Fatalf("cannot read fixture: %v", err)
+	}
+	plan, failure := Parse(string(raw), "encoded-refs.openapi.json")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if plan.Format != "openapi3" {
+		t.Fatalf("unexpected format: %q", plan.Format)
+	}
+	if len(plan.Requests) != 2 {
+		t.Fatalf("unexpected request count: %d", len(plan.Requests))
+	}
+	if len(plan.Skipped) != 0 {
+		t.Fatalf("encoded refs should resolve: %+v", plan.Skipped)
+	}
+
+	byName := map[string]values.PlannedRequest{}
+	for _, request := range plan.Requests {
+		byName[request.Name] = request
+	}
+
+	save, ok := byName["保存检查内容"]
+	if !ok {
+		t.Fatalf("missing request: %v", keysOf(byName))
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(save.HTTP.BodyText), &body); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	data, ok := body["dataJson"].(map[string]any)
+	if !ok {
+		t.Fatalf("encoded $ref was not expanded: %#v", body["dataJson"])
+	}
+	if data["checkInfoCode"] != "string" {
+		t.Fatalf("unexpected nested field: %#v", data)
+	}
+	options, ok := data["options"].([]any)
+	if !ok || len(options) != 1 {
+		t.Fatalf("nested array ref was not expanded: %#v", data["options"])
+	}
+	option, _ := options[0].(map[string]any)
+	if option["radio"] != "string" {
+		t.Fatalf("unexpected nested option: %#v", option)
+	}
+
+	upload, ok := byName["按指定存储桶上传文件"]
+	if !ok {
+		t.Fatalf("missing request: %v", keysOf(byName))
+	}
+	if upload.HTTP.BodyType != "multipart" {
+		t.Fatalf("multipart encoding was lost: %q", upload.HTTP.BodyType)
+	}
+	if len(upload.HTTP.FormRows) != 1 || upload.HTTP.FormRows[0].Name != "bucket" {
+		t.Fatalf("text fields were lost: %+v", upload.HTTP.FormRows)
+	}
+	if !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
+		t.Fatalf("the binary field must be reported: %+v", plan.Warnings)
+	}
+}
+
+// 导入 → 导出 OpenAPI → 再导入：请求数、名称、multipart 编码都要稳定。
+func TestEncodedRefFixtureRoundTrip(t *testing.T) {
+	raw, err := os.ReadFile("testdata/encoded-refs.openapi.json")
+	if err != nil {
+		t.Fatalf("cannot read fixture: %v", err)
+	}
+	first, failure := Parse(string(raw), "encoded-refs.openapi.json")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	items := make([]values.ExportItem, 0, len(first.Requests))
+	for _, request := range first.Requests {
+		items = append(items, values.ExportItem{
+			Name:     request.Name,
+			Folder:   request.Folder,
+			Protocol: request.Protocol,
+			HTTP:     request.HTTP,
+		})
+	}
+	result, buildFailure := Build(values.ExportParams{Target: "openapi3", Title: "Encoded", Items: items})
+	if buildFailure != nil {
+		t.Fatalf("unexpected build error: %v", buildFailure)
+	}
+	second, parseFailure := Parse(result.Content, result.FileName)
+	if parseFailure != nil {
+		t.Fatalf("unexpected parse error: %v", parseFailure)
+	}
+	if len(second.Requests) != len(first.Requests) {
+		t.Fatalf("round-trip lost requests: %d != %d", len(second.Requests), len(first.Requests))
+	}
+	byName := map[string]values.PlannedRequest{}
+	for _, request := range second.Requests {
+		byName[request.Name] = request
+	}
+	save, ok := byName["保存检查内容"]
+	if !ok {
+		t.Fatalf("round-trip lost the request: %v", keysOf(byName))
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(save.HTTP.BodyText), &body); err != nil {
+		t.Fatalf("round-trip body is not JSON: %v", err)
+	}
+	if _, ok := body["dataJson"].(map[string]any); !ok {
+		t.Fatalf("round-trip lost the nested object: %#v", body["dataJson"])
+	}
+	upload := byName["按指定存储桶上传文件"]
+	if upload.HTTP.BodyType != "multipart" {
+		t.Fatalf("round-trip lost multipart encoding: %q", upload.HTTP.BodyType)
+	}
+}
+
+// ---------------------------------------------------------------- 3.1 真实样例
+
+// Scalar 的 3.1 示例文档：webhooks + 数值 exclusiveMinimum，保持原样作为回归输入。
+func TestOpenAPI31ScalarFixture(t *testing.T) {
+	raw, err := os.ReadFile("testdata/openapi31-scalar-galaxy.yaml")
+	if err != nil {
+		t.Fatalf("cannot read fixture: %v", err)
+	}
+	plan, failure := Parse(string(raw), "openapi31-scalar-galaxy.yaml")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if plan.Format != "openapi31" {
+		t.Fatalf("unexpected format: %q", plan.Format)
+	}
+	if len(plan.Requests) == 0 {
+		t.Fatal("the fixture should import at least one request")
+	}
+	// webhooks 是服务端回调，不能当请求导入，但必须让用户知道被跳过了。
+	if !hasNotice(plan.Warnings, "webhooksIgnored", "") {
+		t.Fatalf("webhooks must be reported: %+v", plan.Warnings)
+	}
+}
+
+func TestOpenAPI31WebhookOnlyIsRejected(t *testing.T) {
+	raw, err := os.ReadFile("testdata/openapi31-webhook.yaml")
+	if err != nil {
+		t.Fatalf("cannot read fixture: %v", err)
+	}
+	_, failure := Parse(string(raw), "openapi31-webhook.yaml")
+	if failure == nil {
+		t.Fatal("a webhook-only document should not be imported as requests")
+	}
+	if !strings.Contains(strings.ToLower(failure.Message), "webhook") {
+		t.Fatalf("the error should explain webhooks: %s", failure.Message)
+	}
+}
+
+func TestOpenAPI31ContentMediaTypeIsFile(t *testing.T) {
+	content := `
+openapi: 3.1.0
+info: {title: Upload, version: 1.0.0}
+paths:
+  /upload:
+    post:
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: {type: string, contentMediaType: application/octet-stream}
+                note: {type: string, examples: [hi]}
+      responses:
+        '200': {description: ok}
+`
+	plan, failure := Parse(content, "upload.yaml")
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	http := plan.Requests[0].HTTP
+	if http.BodyType != "multipart" {
+		t.Fatalf("multipart encoding was lost: %q", http.BodyType)
+	}
+	if len(http.FormRows) != 1 || http.FormRows[0].Name != "note" {
+		t.Fatalf("text field was lost: %+v", http.FormRows)
+	}
+	if !hasNotice(plan.Warnings, "multipartFilesDropped", "file") {
+		t.Fatalf("contentMediaType binary should be treated as a file: %+v", plan.Warnings)
+	}
 }
