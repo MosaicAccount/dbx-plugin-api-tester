@@ -275,6 +275,36 @@ export function normalizeKV(value) {
   return rows.length ? rows : [blankKV()];
 }
 
+/**
+ * 这个 Enter 是否只是输入法在确认上屏。
+ *
+ * 输入法（拼音、五笔、日文等）用 Enter 确认候选词时会先触发一次 keydown，这类事件带
+ * `isComposing`，部分浏览器只在 `keyCode` 上留 229。它属于文本输入的一部分，不能被
+ * 当成"确认 / 发送 / 新增一行"这类命令：一旦顺着它执行命令并挪动焦点，输入法稍后到达
+ * 的上屏文本就会落进新的焦点，用户看到的就是"刚输入的内容跳走了"。
+ *
+ * @param {{ key?: string, isComposing?: boolean, keyCode?: number } | null | undefined} event
+ */
+export function isComposingEnter(event) {
+  if (!event || event.key !== "Enter") return false;
+  return Boolean(event.isComposing || event.keyCode === 229);
+}
+
+/**
+ * 键值行 / 表单行里按下的 Enter 是否应该追加一行。
+ *
+ * 只有最后一行的 Enter 才追加，让用户在末尾连续录入下一项；输入法确认上屏的那次
+ * Enter 不算（见 isComposingEnter）。
+ *
+ * @param {{ key?: string, isComposing?: boolean, keyCode?: number } | null | undefined} event
+ * @param {number} index 触发按键的行下标
+ * @param {number} length 当前行数
+ */
+export function shouldAppendRowOnEnter(event, index, length) {
+  if (!event || event.key !== "Enter" || isComposingEnter(event)) return false;
+  return index === length - 1;
+}
+
 // ---------------------------------------------------------------------------
 // 变量与环境
 // ---------------------------------------------------------------------------

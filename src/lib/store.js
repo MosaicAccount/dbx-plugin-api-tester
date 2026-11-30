@@ -1169,13 +1169,6 @@ export function removeKV(scope, listName, index) {
   scheduleDraftPersist();
 }
 
-/** 在最后一行的输入框里按 Enter 时追加一行。返回是否处理了该次按键。 */
-export function appendKVOnEnter(scope, listName, index) {
-  if (index !== current()[scope][listName].length - 1) return false;
-  addKV(scope, listName);
-  return true;
-}
-
 export function setResponseTab(tab) {
   const next = tab === "headers" || tab === "request" ? tab : "body";
   update((s) => ({ ...s, responseTab: next }));

@@ -11,7 +11,7 @@
    */
   import { untrack } from "svelte";
   import SelectMenu from "./SelectMenu.svelte";
-  import { NEW_FOLDER, normalizeFolder } from "../lib/model.js";
+  import { NEW_FOLDER, isComposingEnter, normalizeFolder } from "../lib/model.js";
 
   let {
     t,
@@ -92,7 +92,7 @@
       cancel();
       return;
     }
-    if (event.key !== "Enter") return;
+    if (event.key !== "Enter" || isComposingEnter(event)) return;
     // textarea 里的 Enter 要换行，不能触发确认。
     if (event.target.tagName === "TEXTAREA") return;
     event.preventDefault();

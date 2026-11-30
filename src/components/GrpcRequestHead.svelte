@@ -17,6 +17,7 @@
     PROTO_TOTAL_LIMIT,
     byteLength,
     formatBytes,
+    isComposingEnter,
     protoDependents,
     protoImportGaps,
     isCollectionFileName,
@@ -312,7 +313,8 @@
       variables={$appState.variables}
       oninput={onTargetInput}
       onkeydown={(event) => {
-        if (event.key !== "Enter") return;
+        // 输入法确认上屏的 Enter 不能触发"连接并发现方法"。
+        if (event.key !== "Enter" || isComposingEnter(event)) return;
         event.preventDefault();
         void discoverGrpc();
       }}

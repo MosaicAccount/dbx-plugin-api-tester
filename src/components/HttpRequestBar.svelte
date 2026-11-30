@@ -9,7 +9,7 @@
    */
   import SelectMenu from "./SelectMenu.svelte";
   import TemplateInput from "./TemplateInput.svelte";
-  import { HTTP_METHODS, methodTone } from "../lib/model.js";
+  import { HTTP_METHODS, isComposingEnter, methodTone } from "../lib/model.js";
   import { cancelCurrentRequest, cancelDownload, patchHttp, sendHttp, state as appState } from "../lib/store.js";
 
   /**
@@ -57,7 +57,8 @@
     variables={$appState.variables}
     oninput={(value) => patchHttp({ url: value })}
     onkeydown={(event) => {
-      if (event.key !== "Enter") return;
+      // 输入法确认上屏的 Enter 只该结束候选词，不能顺手把请求发出去。
+      if (event.key !== "Enter" || isComposingEnter(event)) return;
       event.preventDefault();
       if (!sending) void sendHttp();
     }}

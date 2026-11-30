@@ -9,9 +9,10 @@
    * 文件由宿主分块读出并暂存在 sidecar，快照只保存文件名 / 类型 / 大小；重新打开
    * 请求后需要重新选择。
    */
+  import { tick } from "svelte";
   import * as host from "../lib/host.js";
   import TemplateInput from "./TemplateInput.svelte";
-  import { formatBytes, formFileCount, multipartTotalBytes } from "../lib/model.js";
+  import { formatBytes, formFileCount, multipartTotalBytes, shouldAppendRowOnEnter } from "../lib/model.js";
   import {
     addFormFiles,
     addFormRow,
@@ -79,13 +80,19 @@
 
   /** 文本框里按 Enter 追加新行，和参数 / 请求头的键值编辑器保持一致。 */
   function onFieldKeydown(event, index) {
-    if (event.key !== "Enter" || index !== rows.length - 1) return;
+    if (!shouldAppendRowOnEnter(event, index, rows.length)) return;
     event.preventDefault();
+    // 容器要在同步阶段取好：事件派发结束后 currentTarget 会失效，target 才一直有效。
+    const container = event.target.closest(".kv-editor");
     addFormRow("text");
-    queueMicrotask(() => {
-      const inputs = event.currentTarget.closest(".kv-editor")?.querySelectorAll(".kv-row:last-child input");
-      if (inputs && inputs[1]) inputs[1].focus();
-    });
+    void focusLastRowField(container);
+  }
+
+  /** 追加行之后把焦点交给新行的「字段名」，否则下一个字符会落在上一行。 */
+  async function focusLastRowField(container) {
+    await tick();
+    const inputs = container?.querySelectorAll(".kv-row:last-child input");
+    if (inputs && inputs[1]) inputs[1].focus();
   }
 </script>
 
