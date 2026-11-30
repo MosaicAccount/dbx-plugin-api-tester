@@ -1057,3 +1057,160 @@ func TestSendRedirectLimit(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------- TRACE / CONNECT
+
+// TRACE 只是普通动词：后端按 token 校验后原样发出，响应按常规处理。
+func TestSendTraceMethod(t *testing.T) {
+	seen := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requestLine := request.Method + " " + request.RequestURI
+		seen <- requestLine
+		writer.Header().Set("Content-Type", "text/plain")
+		_, _ = writer.Write([]byte("echo:" + requestLine))
+	}))
+	defer server.Close()
+
+	result, failure := Send(context.Background(), SendParams{Method: "TRACE", URL: server.URL + "/trace"})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if got := <-seen; got != "TRACE /trace" {
+		t.Fatalf("server saw %q, want %q", got, "TRACE /trace")
+	}
+	if result.Status != http.StatusOK || result.BodyText != "echo:TRACE /trace" {
+		t.Fatalf("unexpected result: %d %q", result.Status, result.BodyText)
+	}
+	if result.Request == nil || result.Request.Method != "TRACE" {
+		t.Fatalf("sent request should report TRACE: %+v", result.Request)
+	}
+}
+
+// CONNECT 的权威形式（URL 没有路径）必须写成 "CONNECT host:port"，
+// 而不是往请求行里塞一个路径；Go 服务端会把 authority 放进 URL.Host。
+func TestSendConnectMethodAuthorityForm(t *testing.T) {
+	seen := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seen <- request.Method + " " + request.RequestURI
+		if request.URL.Path != "" {
+			t.Errorf("authority-form CONNECT should not carry a path, got %q", request.URL.Path)
+		}
+		// 2xx CONNECT 下这段内容属于隧道数据，客户端不会当正文读取。
+		writer.Header().Set("Content-Type", "text/plain")
+		_, _ = writer.Write([]byte("established"))
+	}))
+	defer server.Close()
+
+	result, failure := Send(context.Background(), SendParams{Method: "CONNECT", URL: server.URL})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	want := "CONNECT " + strings.TrimPrefix(server.URL, "http://")
+	if got := <-seen; got != want {
+		t.Fatalf("server saw %q, want %q", got, want)
+	}
+	if result.Status != http.StatusOK {
+		t.Fatalf("unexpected status: %d", result.Status)
+	}
+	// 2xx CONNECT 之后连接就是隧道，响应里没有可读的 HTTP 正文。
+	if result.BodyKind != "empty" || result.BodyText != "" {
+		t.Fatalf("tunnel response should have no body: kind=%s text=%q", result.BodyKind, result.BodyText)
+	}
+	if result.Request == nil || result.Request.Method != "CONNECT" {
+		t.Fatalf("sent request should report CONNECT: %+v", result.Request)
+	}
+}
+
+// 带路径的 CONNECT（net/rpc 风格）走普通请求行，和自定义方法一样处理。
+func TestSendConnectMethodWithPath(t *testing.T) {
+	seen := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seen <- request.Method + " " + request.RequestURI
+		writer.Header().Set("Content-Type", "text/plain")
+		_, _ = writer.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	result, failure := Send(context.Background(), SendParams{Method: "CONNECT", URL: server.URL + "/rpc"})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if got := <-seen; got != "CONNECT /rpc" {
+		t.Fatalf("server saw %q, want %q", got, "CONNECT /rpc")
+	}
+	if result.Status != http.StatusOK || result.BodyKind != "empty" {
+		t.Fatalf("unexpected result: %d %q", result.Status, result.BodyKind)
+	}
+}
+
+// 非 2xx 的 CONNECT 仍是普通 HTTP 响应：错误页必须照常读出来，
+// 用户才能看到服务端为什么拒绝（405/407 等）。
+func TestSendConnectMethodKeepsNon2xxBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = writer.Write([]byte(`{"error":"CONNECT not allowed"}`))
+	}))
+	defer server.Close()
+
+	result, failure := Send(context.Background(), SendParams{Method: "CONNECT", URL: server.URL})
+	if failure != nil {
+		t.Fatalf("unexpected error: %v", failure)
+	}
+	if result.Status != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", result.Status)
+	}
+	if result.BodyKind != "text" || !strings.Contains(result.BodyText, "CONNECT not allowed") {
+		t.Fatalf("error body should be readable: kind=%s text=%q", result.BodyKind, result.BodyText)
+	}
+}
+
+// 2xx 的 CONNECT 表示隧道已建立，响应没有正文。真实代理会保持连接打开，
+// 这里必须立刻返回状态与响应头，不能等到超时（旧实现会一直 ReadAll 到超时）。
+func TestSendConnectTunnelDoesNotWaitForBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodConnect {
+			t.Errorf("method = %s, want CONNECT", request.Method)
+		}
+		hijacker, ok := writer.(http.Hijacker)
+		if !ok {
+			t.Error("response writer does not support hijacking")
+			return
+		}
+		conn, buffer, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		// 与真实代理一致：只有状态行，没有 Content-Length，随后保持隧道打开。
+		_, _ = buffer.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = buffer.Flush()
+		<-release
+	}))
+	defer server.Close()
+	// LIFO：先放行 handler，server.Close 才不会一直等在途请求。
+	defer close(release)
+
+	started := time.Now()
+	result, failure := Send(context.Background(), SendParams{
+		Method:    "CONNECT",
+		URL:       server.URL,
+		TimeoutMs: 5000,
+	})
+	elapsed := time.Since(started)
+
+	if failure != nil {
+		t.Fatalf("CONNECT tunnel reported %v after %v", failure, elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("CONNECT tunnel waited %v for a body; a 2xx CONNECT has none", elapsed)
+	}
+	if result.Status != http.StatusOK || result.BodyKind != "empty" {
+		t.Fatalf("unexpected tunnel result: status=%d kind=%s", result.Status, result.BodyKind)
+	}
+	if result.SizeBytes != 0 || result.BodyText != "" {
+		t.Fatalf("tunnel response should have no body: size=%d text=%q", result.SizeBytes, result.BodyText)
+	}
+}

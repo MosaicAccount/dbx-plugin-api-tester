@@ -328,12 +328,24 @@ func SendWithUploads(ctx context.Context, params SendParams, uploads UploadResol
 	}
 	defer response.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(response.Body, int64(maxBody)+1))
-	if err != nil {
-		if failure := contextFailure(ctx); failure != nil {
-			return nil, failure
+	// 2xx 的 CONNECT 响应表示连接已经切换成隧道：RFC 9110 §9.3.6 规定这种响应
+	// 不带正文，服务端也不该发 Content-Length / Transfer-Encoding。真实代理会
+	// 保持隧道打开，这里如果继续 ReadAll，就会一直等到对端关闭或超时，把一个
+	// 已经成功的 CONNECT 变成 timeout 错误。
+	//
+	// 状态码不是 2xx 时按普通响应读：405/407 这类错误页正是用户要看的内容。
+	tunnel := method == http.MethodConnect &&
+		response.StatusCode >= 200 && response.StatusCode <= 299
+
+	var data []byte
+	if !tunnel {
+		data, err = io.ReadAll(io.LimitReader(response.Body, int64(maxBody)+1))
+		if err != nil {
+			if failure := contextFailure(ctx); failure != nil {
+				return nil, failure
+			}
+			return nil, httpTransportError(err)
 		}
-		return nil, httpTransportError(err)
 	}
 	truncated := len(data) > maxBody
 	if truncated {

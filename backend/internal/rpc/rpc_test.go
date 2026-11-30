@@ -397,3 +397,42 @@ func TestDownloadMethodsStreamBody(t *testing.T) {
 		t.Fatalf("expected invalid-params for a blank downloadId, got %#v", err)
 	}
 }
+
+// http/send 必须原样透传 TRACE / CONNECT：后端只做 token 校验、没有方法白名单，
+// RPC 层不能吞掉或改写这两个动词——界面下拉里已经能选，发不出去才是 bug。
+func TestHTTPSendPassesTraceAndConnectThrough(t *testing.T) {
+	seen := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seen <- request.Method + " " + request.RequestURI
+		writer.Header().Set("Content-Type", "text/plain")
+		_, _ = writer.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	for _, method := range []string{"TRACE", "CONNECT"} {
+		params, marshalError := json.Marshal(map[string]any{"method": method, "url": server.URL + "/m"})
+		if marshalError != nil {
+			t.Fatalf("marshal params: %v", marshalError)
+		}
+		result, failure := handler.Dispatch(MethodHTTPSend, params)
+		if failure != nil {
+			t.Fatalf("%s: unexpected error: %v", method, failure)
+		}
+		send, ok := result.(*httptool.SendResult)
+		if !ok {
+			t.Fatalf("%s: unexpected result type %T", method, result)
+		}
+		if send.Status != http.StatusOK {
+			t.Fatalf("%s: status = %d", method, send.Status)
+		}
+		if send.Request == nil || send.Request.Method != method {
+			t.Fatalf("%s: sent request = %+v", method, send.Request)
+		}
+		if got, want := <-seen, method+" /m"; got != want {
+			t.Fatalf("server saw %q, want %q", got, want)
+		}
+	}
+}
