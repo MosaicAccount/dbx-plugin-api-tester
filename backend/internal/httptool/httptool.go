@@ -43,6 +43,15 @@ const (
 // 让用户以为网络有问题。
 var errTooManyRedirects = errors.New("too many redirects")
 
+// Timeout 返回这次请求的超时（含默认值与上下限）。
+//
+// 一次性请求用它约束整条请求；流式请求用它约束"连接 + 等响应头"，
+// 正文持续时间由会话的空闲/时长上限负责。两条路径共用同一个换算，
+// 避免界面填的值在一处被夹到 120 秒、另一处却是别的数。
+func (p SendParams) Timeout() time.Duration {
+	return time.Duration(values.ClampInt(p.TimeoutMs, defaultHTTPTimeoutMs, 1, maxHTTPTimeoutMs)) * time.Millisecond
+}
+
 type SendParams struct {
 	Method          string            `json:"method"`
 	URL             string            `json:"url"`
@@ -205,184 +214,23 @@ func Send(ctx context.Context, params SendParams) (*SendResult, *apperr.Error) {
 }
 
 // SendWithUploads 与 Send 相同，但可以用 uploads 解析分块暂存的文件。
+//
+// 请求的组装、发送与响应收尾分别在 prepare.go / finish 里，和 OpenStream 共用；
+// 这里只表达"一次性读完"这一种用法。
 func SendWithUploads(ctx context.Context, params SendParams, uploads UploadResolver) (*SendResult, *apperr.Error) {
-	method := strings.ToUpper(strings.TrimSpace(params.Method))
-	if method == "" {
-		method = http.MethodGet
+	plan, failure := prepare(ctx, params, uploads, prepareOptions{})
+	if failure != nil {
+		return nil, failure
 	}
-	if !validHTTPMethod(method) {
-		return nil, apperr.Invalid("Unsupported HTTP method")
-	}
+	defer plan.cleanup()
 
-	target, err := parseTargetURL(params.URL)
-	if err != nil {
-		return nil, apperr.Invalid(err.Error())
-	}
-
-	body, pluginError := requestBody(params, uploads)
-	if pluginError != nil {
-		return nil, pluginError
-	}
-
-	timeoutMs := values.ClampInt(params.TimeoutMs, defaultHTTPTimeoutMs, 1, maxHTTPTimeoutMs)
-	maxBody := values.ClampInt(params.MaxBodyBytes, defaultMaxBodyBytes, 1024, maxBodyBytesLimit)
-	followRedirects := true
-	if params.FollowRedirects != nil {
-		followRedirects = *params.FollowRedirects
-	}
-	maxRedirects := params.MaxRedirects
-	if maxRedirects <= 0 {
-		maxRedirects = defaultMaxRedirects
-	}
-	if maxRedirects > maxRedirectsLimit {
-		maxRedirects = maxRedirectsLimit
-	}
-
-	clonedTransport := newHTTPTransport(params.SkipTLSVerify)
-	defer clonedTransport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: clonedTransport,
-		Timeout:   time.Duration(timeoutMs) * time.Millisecond,
-	}
-	redirects := make([]Redirect, 0, 2)
-	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		if !followRedirects {
-			return http.ErrUseLastResponse
-		}
-		if len(via) > maxRedirects {
-			// 带上限值：前端提示里要能告诉用户"现在是 10 跳"，而不是只说失败。
-			return fmt.Errorf("%w: stopped after %d redirects", errTooManyRedirects, maxRedirects)
-		}
-		if request.Response != nil {
-			redirects = append(redirects, Redirect{
-				Status: request.Response.StatusCode,
-				URL:    request.URL.String(),
-			})
-		}
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
-
-	bodyReader, err := body.open()
-	if err != nil {
-		return nil, apperr.Internal("Cannot build the request body")
-	}
-	if body.length == 0 {
-		// 自定义 reader 不会被 NewRequest 识别成 NoBody；长度 0 时显式换成
-		// http.NoBody，避免空正文退化成 chunked 传输。
-		_ = bodyReader.Close()
-		bodyReader = http.NoBody
-	}
-	request, err := http.NewRequestWithContext(ctx, method, target.String(), bodyReader)
-	if err != nil {
-		_ = bodyReader.Close()
-		return nil, apperr.Invalid("Cannot build the request: " + err.Error())
-	}
-	if body.length > 0 {
-		defer func() { _ = bodyReader.Close() }()
-	}
-	// body.open 是自定义 reader，http.NewRequest 推不出长度，必须显式设置，
-	// 否则会退化成 chunked 传输（部分服务端/网关不接受上传使用 chunked）。
-	request.ContentLength = body.length
-	if body.length > 0 {
-		request.GetBody = body.open
-	}
-
-	userAgentSet, headerFailure := applyUserHeaders(request, params.Headers)
-	if headerFailure != nil {
-		_ = bodyReader.Close()
-		return nil, headerFailure
-	}
-	if !userAgentSet {
-		request.Header.Set("User-Agent", "DBX-API-Tester/"+Version())
-	}
-	// multipart 的 boundary 只有 sidecar 知道：用户手填的 Content-Type 一定对不上，直接覆盖。
-	if body.contentType != "" {
-		request.Header.Del("Content-Type")
-		request.Header.Set("Content-Type", body.contentType)
-	}
-
-	started := time.Now()
-	// 在 client.Do 之前抓：此时头已经补全（User-Agent、真实 boundary 的
-	// Content-Type、覆盖的 Host），重定向后 request 会被复制，抓晚了只会拿到第一跳。
-	sent := sentRequest(request)
-	sent.Body = body.sent
-	response, err := client.Do(request)
-	if err != nil {
-		if failure := contextFailure(ctx); failure != nil {
-			return nil, failure
-		}
-		// 重定向超限要先于通用传输错误判断：它是策略限制，不是网络故障，
-		// 分类错了前端就会把用户引到检查 DNS/证书的方向。
-		if errors.Is(err, errTooManyRedirects) {
-			return nil, apperr.Upstream(
-				apperr.KindTooManyRedirects,
-				"Stopped after more than %d redirects; raise the limit or disable following redirects",
-				maxRedirects,
-			)
-		}
-		return nil, httpTransportError(err)
+	response, failure := plan.do(ctx)
+	if failure != nil {
+		return nil, failure
 	}
 	defer response.Body.Close()
 
-	// 2xx 的 CONNECT 响应表示连接已经切换成隧道：RFC 9110 §9.3.6 规定这种响应
-	// 不带正文，服务端也不该发 Content-Length / Transfer-Encoding。真实代理会
-	// 保持隧道打开，这里如果继续 ReadAll，就会一直等到对端关闭或超时，把一个
-	// 已经成功的 CONNECT 变成 timeout 错误。
-	//
-	// 状态码不是 2xx 时按普通响应读：405/407 这类错误页正是用户要看的内容。
-	tunnel := method == http.MethodConnect &&
-		response.StatusCode >= 200 && response.StatusCode <= 299
-
-	var data []byte
-	if !tunnel {
-		data, err = io.ReadAll(io.LimitReader(response.Body, int64(maxBody)+1))
-		if err != nil {
-			if failure := contextFailure(ctx); failure != nil {
-				return nil, failure
-			}
-			return nil, httpTransportError(err)
-		}
-	}
-	truncated := len(data) > maxBody
-	if truncated {
-		data = data[:maxBody]
-	}
-	elapsed := time.Since(started)
-
-	contentType := response.Header.Get("Content-Type")
-	// Content-Encoding 必须带出去：它为真时 bodyKind 一定是 binary，前端据此
-	// 告诉用户"这是压缩后的原始字节"，而不是让人对着 base64 猜。
-	contentEncoding := contentEncodingLabel(response.Header.Get("Content-Encoding"))
-	bodyKind, bodyText := classifyBody(data, contentType, contentEncoding)
-	// 协商结果只有响应说得准：HTTP/2 下 request.Proto 仍是 HTTP/1.1。
-	sent.HTTPVersion = response.Proto
-	result := &SendResult{
-		Status:          response.StatusCode,
-		StatusText:      statusText(response),
-		HTTPVersion:     response.Proto,
-		URL:             response.Request.URL.String(),
-		Request:         sent,
-		Headers:         headerEntries(response.Header),
-		BodyKind:        bodyKind,
-		ContentType:     contentType,
-		ContentEncoding: contentEncoding,
-		SizeBytes:       int64(len(data)),
-		Truncated:       truncated,
-		ElapsedMs:       elapsed.Milliseconds(),
-		Redirects:       redirects,
-		ReceivedAt:      time.Now().UTC().Format(time.RFC3339),
-	}
-	switch bodyKind {
-	case "text":
-		result.BodyText = bodyText
-	case "binary":
-		result.BodyBase64 = base64.StdEncoding.EncodeToString(data)
-	}
-	return result, nil
+	return plan.finish(ctx, response, plan.maxBody)
 }
 
 func validHTTPMethod(method string) bool {

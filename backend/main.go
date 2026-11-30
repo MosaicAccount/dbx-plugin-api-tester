@@ -2,7 +2,8 @@
 //
 // 结构约定（详见 AGENTS.md）：
 //   - 本文件只做装配与进程生命周期，不含业务逻辑。
-//   - 方法分发在 internal/rpc，HTTP 在 internal/httptool，gRPC 在 internal/grpctool。
+//   - 方法分发在 internal/rpc，HTTP 在 internal/httptool，gRPC 在 internal/grpctool，
+//     SSE 在 internal/ssetool。
 //   - 错误码集中在 internal/apperr，不要在别处手写 JSON-RPC 数字字面量。
 //
 // 协议约束：stdout 只输出 JSON-RPC 消息，任何日志都必须走 stderr。
