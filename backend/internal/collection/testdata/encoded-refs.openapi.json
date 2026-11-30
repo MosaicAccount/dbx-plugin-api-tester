@@ -1,0 +1,86 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "用电检查（脱敏样例）",
+    "version": "1.0.0"
+  },
+  "servers": [
+    { "url": "https://api.example.com/ydjcx" }
+  ],
+  "paths": {
+    "/checkInfo/save": {
+      "post": {
+        "summary": "保存检查内容",
+        "tags": ["检查内容"],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "checkObjectId": { "type": "string" },
+                  "dataJson": {
+                    "$ref": "#/components/schemas/%E6%A3%80%E6%9F%A5%E5%86%85%E5%AE%B9%E4%BF%A1%E6%81%AF"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "ok" }
+        }
+      }
+    },
+    "/file/uploadToBucket": {
+      "post": {
+        "summary": "按指定存储桶上传文件",
+        "tags": ["文件"],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": { "type": "string", "format": "binary", "description": "待上传文件" },
+                  "bucket": { "type": "string", "description": "存储桶名称" }
+                },
+                "required": ["file", "bucket"]
+              },
+              "example": {
+                "file": "temp-object/358.jpg",
+                "bucket": "example"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "ok" }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "检查内容信息": {
+        "type": "object",
+        "properties": {
+          "checkInfoCode": { "type": "string" },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/%E6%A3%80%E6%9F%A5%E9%80%89%E9%A1%B9%E4%BF%A1%E6%81%AF"
+            }
+          }
+        }
+      },
+      "检查选项信息": {
+        "type": "object",
+        "properties": {
+          "optionsType": { "type": "integer" },
+          "radio": { "type": "string" }
+        }
+      }
+    }
+  }
+}

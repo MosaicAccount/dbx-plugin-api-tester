@@ -11,6 +11,7 @@
     collectFolders,
     entryMethod,
     methodTone,
+    stripMethodPrefix,
     protocolTone,
     shouldShowMethod,
   } from "../lib/model.js";
@@ -251,7 +252,9 @@
       {#if shouldShowMethod(item)}
         <span class="method-tag is-{methodTone(entryMethod(item))}">{entryMethod(item)}</span>
       {/if}
-      <span class="side-name">{item.name || t("untitled")}</span>
+      <!-- 名称里已经带了动词时（自动命名会存成 "GET /download"）不再重复显示，
+           否则这行会变成 "GET GET /download"。只影响显示，存的还是原名。 -->
+      <span class="side-name">{stripMethodPrefix(item.name || t("untitled"), entryMethod(item))}</span>
       <span class="side-actions">
         <button
           class="icon-btn"

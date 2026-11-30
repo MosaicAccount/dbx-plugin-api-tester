@@ -647,6 +647,10 @@
           </div>
           <div class="file-card-main">
             <div class="file-card-name" title={file.name || undefined}>{file.name || t("binaryFile")}</div>
+            {#if data.contentEncoding}
+              <!-- 传输层没有透明解压：文件里是压缩后的原始字节，别说成"返回的正文"。 -->
+              <p class="file-card-hint">{t("binaryCompressedHint", { encoding: data.contentEncoding })}</p>
+            {/if}
             {#if !canDownload}
               <p class="file-card-hint">{t("downloadUnsupported")}</p>
             {/if}

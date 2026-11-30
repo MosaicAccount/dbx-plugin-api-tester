@@ -7,7 +7,7 @@
 | 层 | 选型 | 说明 |
 | --- | --- | --- |
 | 前端 | Svelte 5（runes）+ Vite 7 | 官方 `svelte` 模板同款；产物由 Vite 构建到 `ui/` |
-| 后端 | Go 1.22 + 官方 DBX Go SDK | 以 sidecar 形式运行，stdio-jsonl JSON-RPC |
+| 后端 | Go 1.22 + 官方 DBX Go SDK | 以 sidecar 形式运行，stdio-jsonl JSON-RPC；OpenAPI / Swagger 解析自研，不引第三方 spec 库 |
 | 样式 | 原生 CSS + DBX 主题 token | 不引入 UI 框架或 CSS-in-JS，见 `src/styles.css` |
 
 选框架的硬约束来自宿主：DBX 会把 `ui/index.html` 引用的入口脚本与样式表**内联**进沙箱
@@ -34,9 +34,10 @@ src/
 backend/
   main.go              仅装配：SDK 适配、panic 兜底、错误转换
   internal/apperr/     统一错误码与错误分类（唯一来源）
-  internal/values/     跨包共用类型（KeyValue、ClampInt）
+  internal/values/     跨包共用类型（KeyValue、快照与集合导入导出契约）
   internal/httptool/   HTTP 请求执行
   internal/grpctool/   gRPC 反射、proto 文件编译、动态编解码与调用
+  internal/collection/ OpenAPI / Swagger / Postman 解析与生成（自研；3.0/3.1 共用映射）
   internal/rpc/        JSON-RPC 分发、方法名登记、参数解码
   sdk/                 官方 Go SDK 固定副本，非升级任务不要改
 scripts/              发布辅助脚本（不参与打包）
@@ -76,6 +77,15 @@ assets/plugin.svg
 - **stdout 只输出 JSON-RPC**，日志一律 `log.Printf` 走 stderr；不得记录凭据、Token、
   metadata 值或请求体。
 - **跨包类型放 `internal/values`**，避免各包重复定义 `KeyValue` 造成结构漂移。
+  集合导入计划 / 导出参数也定义在这里，字段与 `model.js` 的快照形状一致。
+- **集合解析只返回计划，不碰存储**：`internal/collection` 负责文件 ↔ 计划 / 文档，
+  UI 预览确认后才写宿主存储；警告与跳过项用 `{ code, path, detail }` 返回，
+  文案在前端 `COLLECTION_NOTICE_KEYS` 里翻译，不要把英文提示写进后端。
+- **OpenAPI / Swagger 解析自己实现**：`openapi.go` 里 3.0 与 3.1 共用同一套映射，3.1 只在入口
+  做规范化（type 数组、数值边界、`$ref` 兄弟字段、`const`/`prefixItems`）；Swagger 2.0 单独解析，
+  但复用参数落位、认证、示例生成这些辅助函数。不要再引入第三方 spec 解析库：Go 生态里可用的
+  版本都要求更高的 Go，和官方 SDK 的 1.22 基线冲突。
+- **Go 版本跟官方 DBX SDK 对齐（1.22）**：不要为了某个库去抬工具链；依赖升级前先看它要求的最低 Go。
 - 插件 ID 固定 `com.jlian.apitester`；改版本时同步 `manifest.json` 与 `backend/main.go`。
 
 ## 验证
@@ -199,6 +209,10 @@ dbx-plugin package .
   （如 `chore(automation): register owner/repo for auto-update`）。
 - **正文**：中文，写给维护者看，固定三段「改了什么 / 用户可见影响 / 如何验证」；跨仓库 PR
   （如 `t8y2/dbx-store`）同样适用。
+- **必须关联 issue**：PR 正文用 `Closes #N` 关联这一版真正闭环的 issue（修复用 `Closes`，
+  只完成一部分用 `Refs`），多个 issue 逐行写。合并前用
+  `gh pr view <n> --json closingIssuesReferences` 确认编号都在，不要只在评论里提一句——
+  PR 合完再补，issue 侧栏出不了「Linked pull requests」，只能靠评论反查。
 - **只写结论，不写过程**：不要出现"我这边跑了…""接着我又验证了…"这类对话或工作日志口吻，也不要把
   会话里的临时输出整段贴上去。验证命令可以贴，但写在正文里的结论必须是自己复跑过的。
 - **数字必须对得上**：正文里的 `sha256`、`size`、target 数量、版本号发之前逐一核对，核不实就写核不实。
@@ -223,6 +237,8 @@ dbx-plugin package .
   说明里不要再写固定的「安装」段（下方 Assets 下载哪个平台的包、在 DBX 的「安装插件包」里
   怎么装、插件 ID 不变覆盖安装即可）和「校验」段，也不要写「未签名候选包、签名由维护者执行」
   这类流程说明：安装入口由商店页面承担，签名状态由候选 PR 体现，Release 正文只讲这次的变化。
+- **Release 说明回链 issue 与 PR**：正文末尾附「对应 issue」小节，逐条写 `#N 标题`（修复 / 实现），
+  并注明由哪个 PR 实现。这样以后看 Release 就能反查到 issue 与实现 PR，不必翻时间线。
 - **Release 资产**：复用 workflow 只上传 `.dbxp` 与 `release-candidates.json`；每包
   `.artifact.json` 由发布 workflow 之后的 `sidecars` job 自动补传
   （`scripts/backfill-release-sidecars.mjs`）。补传前会用 `release-candidates.json` 逐项核对

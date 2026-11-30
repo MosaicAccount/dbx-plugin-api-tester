@@ -45,8 +45,30 @@
 - 多级目录树：侧栏顶部 `+` 或目录行 `+` 可新建请求/子目录，目录支持折叠与删除
 - 请求保存/另存为、历史记录、草稿自动恢复；保存时从已有目录中选择，或直接新建目录
 - 中英文、浅色/深色主题（跟随 DBX 注入的 `--color-*` / `--radius-*` / `--font-*` token）
-- 顶栏「设置」可修改 HTTP / gRPC 的默认超时，新建请求会带上它
+- 顶栏只留三个入口：环境选择（下拉里带「管理变量」）、「另存为」与「保存」
+- 侧栏标题栏两个入口：「+」新建请求 / 目录，「⋮」导入 / 导出接口
 - `Cmd/Ctrl + Enter` 发送请求，`Cmd/Ctrl + S` 保存，`Shift + Cmd/Ctrl + S` 另存为
+
+**变量与集合**
+- 全局变量 + 多个环境：`{{name}}` 在 URL、query、请求头、正文（raw / 表单）以及 gRPC
+  target / metadata / message 里于发送前展开一次；草稿、历史与导出保留模板原文
+- 顶栏与「变量」弹窗都能切换当前环境；弹窗里先选中某个环境，再点底部「应用」把它应用到请求（正在生效的那条标「使用中」）
+- URL、参数、请求头、正文与 gRPC 目标里的 `{{name}}` 就地标色：
+  已定义显示绿色、当前环境与全局都没有的显示红色，红边框同时提示该字段引用了未定义变量
+- 缺失变量在发送前拦下并逐条点名，不会把 `{{name}}` 原样发出去
+- `secret` 变量在列表与编辑器中掩码（可临时显示），导出时默认跳过；值不写进历史记录
+- 导入 / 导出 Postman Environment JSON 与 `.env`
+- 导入 OpenAPI 3.0 / 3.1、Swagger 2.0（JSON / YAML）与 Postman Collection v2.1：格式自动识别，
+  先预览目录、请求、警告与跳过项，选目标目录与同名冲突策略后整批写入；集合级变量自动建成环境。
+  OpenAPI 3.1 的 `webhooks` 只提示、不导入（它们是服务端回调，不是可主动发送的请求）
+- multipart 正文保留编码与文本字段；文件内容写不进集合文件，导入后按提示手动选择文件
+  （导出时 OpenAPI 写 `format: binary` 占位、Postman 写 `formdata` 文件字段，往返不丢字段）
+- 导出先选 OpenAPI 或 Postman；OpenAPI 下再选 3.0（`openapi.json` / `openapi.yaml`，OAS §4.3 建议的根文档名）、
+  3.1（同为 `openapi.*`，根文档版本写 3.1.0）或 Swagger 2.0（`swagger.json` / `swagger.yaml`），
+  Postman 为 v2.1（`<集合名>.postman_collection.json`，Postman 官方导出名）：范围用带多选框的目录树选，可全选、勾一个或多个目录、或精确到某几条接口；
+  还能顺便带上一个环境（Postman 写成集合变量，OpenAPI / Swagger 写进 `x-dbx-variables` 扩展字段，敏感变量一律不导出）；
+  gRPC 请求会被跳过并在结果里列出；导出优先落成文件（原生保存 → 浏览器下载 → 剪贴板依次兜底）
+- 导入上限：文件 ≤ 2 MB、请求 ≤ 1000、目录 ≤ 16 层；整批成功或整批不写，取消导入不落库
 
 ## 安装与使用
 
@@ -125,6 +147,7 @@ backend/
   internal/inflight/     # 进行中请求的 requestId -> 取消函数注册表
   internal/httptool/     # HTTP 请求执行
   internal/grpctool/     # gRPC 反射、proto 文件编译、动态编解码与调用
+  internal/collection/   # OpenAPI / Swagger / Postman 集合解析与生成
   internal/rpc/          # JSON-RPC 分发与方法登记
   sdk/                   # 随插件 CLI 0.1.10 分发的 DBX Go SDK（见下）
 assets/plugin.svg
@@ -190,7 +213,7 @@ npm run build          # 输出到 ui/，成功时打印 DBX_UI_BUILD_SUCCESS
 dbx-plugin package .
 ```
 
-本地产物是当前平台（本机为 `darwin-arm64`）的未签名候选包 `dist/com.jlian.apitester-0.1.3-darwin-arm64.dbxp` 及其 `.artifact.json`。
+本地产物是当前平台（本机为 `darwin-arm64`）的未签名候选包 `dist/com.jlian.apitester-0.1.4-SNAPSHOT-darwin-arm64.dbxp` 及其 `.artifact.json`。
 
 ### 多平台打包
 

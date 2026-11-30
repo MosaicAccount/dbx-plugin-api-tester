@@ -16,11 +16,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"path"
 	"strings"
@@ -186,7 +186,9 @@ func (m *DownloadManager) Start(params SendParams, downloadID string) (*Download
 			return http.ErrUseLastResponse
 		}
 		if len(via) > maxRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			// 与 http/send 用同一个哨兵：Start 里靠 errors.Is 把它翻译成
+			// tooManyRedirects，而不是让它掉进 network。
+			return fmt.Errorf("%w: stopped after %d redirects", errTooManyRedirects, maxRedirects)
 		}
 		if request.Response != nil {
 			redirects = append(redirects, Redirect{
@@ -229,28 +231,11 @@ func (m *DownloadManager) Start(params SendParams, downloadID string) (*Download
 		request.GetBody = body.open
 	}
 
-	userAgentSet := false
-	for _, header := range params.Headers {
-		name := strings.TrimSpace(header.Name)
-		if name == "" {
-			continue
-		}
-		if textproto.CanonicalMIMEHeaderKey(name) == "" {
-			cleanup()
-			return nil, apperr.Invalid(fmt.Sprintf("Invalid header name %q", name))
-		}
-		if !validHeaderValue(header.Value) {
-			cleanup()
-			return nil, apperr.Invalid(fmt.Sprintf("Header %q contains an invalid value", name))
-		}
-		if strings.EqualFold(name, "Host") {
-			request.Host = header.Value
-			continue
-		}
-		if strings.EqualFold(name, "User-Agent") {
-			userAgentSet = true
-		}
-		request.Header.Add(name, header.Value)
+	userAgentSet, headerFailure := applyUserHeaders(request, params.Headers)
+	if headerFailure != nil {
+		_ = bodyReader.Close()
+		cleanup()
+		return nil, headerFailure
 	}
 	if !userAgentSet {
 		request.Header.Set("User-Agent", "DBX-API-Tester/"+Version())
@@ -269,6 +254,15 @@ func (m *DownloadManager) Start(params SendParams, downloadID string) (*Download
 	if requestError != nil {
 		cancel()
 		transport.CloseIdleConnections()
+		// 重定向超限是策略限制：先于 timeout/通用传输错误判断，否则会被归成
+		// network 或 timeout，把用户引向错误的排查方向。
+		if errors.Is(requestError, errTooManyRedirects) {
+			return nil, apperr.Upstream(
+				apperr.KindTooManyRedirects,
+				"Stopped after more than %d redirects; raise the limit or disable following redirects",
+				maxRedirects,
+			)
+		}
 		if headerFired {
 			return nil, apperr.Upstream(apperr.KindTimeout, "Timed out waiting for the download to start")
 		}

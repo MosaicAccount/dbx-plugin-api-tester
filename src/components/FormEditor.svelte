@@ -10,6 +10,7 @@
    * 请求后需要重新选择。
    */
   import * as host from "../lib/host.js";
+  import TemplateInput from "./TemplateInput.svelte";
   import { formatBytes, formFileCount, multipartTotalBytes } from "../lib/model.js";
   import {
     addFormFiles,
@@ -18,6 +19,7 @@
     removeFormFile,
     removeFormRow,
     setFormRowKind,
+    state as appState,
   } from "../lib/store.js";
 
   let { t, http } = $props();
@@ -138,14 +140,13 @@
           {/if}
         </button>
       {/if}
-      <input
-        class="input"
+      <TemplateInput
         value={row.name}
         placeholder={t("formFieldName")}
-        spellcheck="false"
-        aria-label={t("formFieldName")}
+        ariaLabel={t("formFieldName")}
         title={multipart && row.kind === "file" ? t("formFieldNameEmptyHint") : undefined}
-        oninput={(event) => patchFormRow(index, { name: event.currentTarget.value })}
+        variables={$appState.variables}
+        oninput={(value) => patchFormRow(index, { name: value })}
         onkeydown={(event) => onFieldKeydown(event, index)}
       />
       {#if multipart && row.kind === "file"}
@@ -213,13 +214,12 @@
           {/if}
         </div>
       {:else}
-        <input
-          class="input"
+        <TemplateInput
           value={row.value}
           placeholder={t("value")}
-          spellcheck="false"
-          aria-label={t("value")}
-          oninput={(event) => patchFormRow(index, { value: event.currentTarget.value })}
+          ariaLabel={t("value")}
+          variables={$appState.variables}
+          oninput={(value) => patchFormRow(index, { value })}
           onkeydown={(event) => onFieldKeydown(event, index)}
         />
       {/if}

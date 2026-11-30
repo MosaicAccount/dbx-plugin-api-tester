@@ -474,6 +474,64 @@ func TestDownloadDoesNotRequestCompression(t *testing.T) {
 	}
 }
 
+// 下载和发送共用同一套头校验：非法头名同样要在参数边界拒绝，不能等到
+// client.Do 才炸出一个被误分类成 network 的传输层错误。
+func TestDownloadRejectsInvalidHeaderNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Length", "2")
+		_, _ = writer.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	manager := NewDownloadManager(nil)
+	defer manager.CloseAll()
+
+	for _, name := range []string{"Bad Header", "X\nY", "X:Y", ""} {
+		_, failure := manager.Start(SendParams{
+			Method:  "GET",
+			URL:     server.URL,
+			Headers: []values.KeyValue{{Name: name, Value: "x"}},
+		}, "")
+		if failure == nil {
+			t.Fatalf("header name %q should be rejected", name)
+		}
+		if failure.Code != apperr.CodeInvalidParams || failure.Kind != apperr.KindInvalid {
+			t.Fatalf("header name %q: got code=%d kind=%q, want %d/%q", name, failure.Code, failure.Kind, apperr.CodeInvalidParams, apperr.KindInvalid)
+		}
+	}
+}
+
+// 重定向超限在下载路径上也要分类成 tooManyRedirects，不能掉进 network。
+func TestDownloadRedirectLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		index, _ := strconv.Atoi(strings.TrimPrefix(request.URL.Path, "/hop/"))
+		if index >= 11 {
+			writer.Header().Set("Content-Length", "4")
+			_, _ = writer.Write([]byte("done"))
+			return
+		}
+		http.Redirect(writer, request, "/hop/"+strconv.Itoa(index+1), http.StatusFound)
+	}))
+	defer server.Close()
+
+	manager := NewDownloadManager(nil)
+	defer manager.CloseAll()
+
+	_, failure := manager.Start(SendParams{Method: "GET", URL: server.URL + "/hop/0"}, "")
+	if failure == nil {
+		t.Fatal("expected the redirect limit to trigger")
+	}
+	if failure.Kind != apperr.KindTooManyRedirects {
+		t.Fatalf("kind = %q, want %q (%s)", failure.Kind, apperr.KindTooManyRedirects, failure.Message)
+	}
+	if failure.Code != apperr.CodeUpstream {
+		t.Fatalf("code = %d, want %d", failure.Code, apperr.CodeUpstream)
+	}
+	if !strings.Contains(failure.Message, strconv.Itoa(defaultMaxRedirects)) {
+		t.Fatalf("message %q should mention the limit %d", failure.Message, defaultMaxRedirects)
+	}
+}
+
 // testUploadResolver 是最小的暂存区替身：下载只通过 Stat/Open 读暂存文件，
 // 不需要真实的临时文件与回收逻辑。
 type testUploadResolver struct {

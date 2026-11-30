@@ -71,6 +71,38 @@ func TestMarshalOmitsEmptyData(t *testing.T) {
 	}
 }
 
+// 重定向超限是独立分类：前端靠 kind 提示"提高上限或关闭跟随"，所以它必须
+// 稳定序列化成 tooManyRedirects，而不是被并进 network。
+func TestTooManyRedirectsKindSerialization(t *testing.T) {
+	if string(KindTooManyRedirects) != "tooManyRedirects" {
+		t.Fatalf("unexpected kind string %q", string(KindTooManyRedirects))
+	}
+
+	err := Upstream(KindTooManyRedirects, "Stopped after more than %d redirects", 10)
+	encoded, marshalError := json.Marshal(err)
+	if marshalError != nil {
+		t.Fatalf("unexpected marshal error: %v", marshalError)
+	}
+
+	var payload struct {
+		Code    int            `json:"code"`
+		Message string         `json:"message"`
+		Data    map[string]any `json:"data"`
+	}
+	if unmarshalError := json.Unmarshal(encoded, &payload); unmarshalError != nil {
+		t.Fatalf("unexpected unmarshal error: %v", unmarshalError)
+	}
+	if payload.Code != int(CodeUpstream) {
+		t.Fatalf("unexpected code %d", payload.Code)
+	}
+	if payload.Data["kind"] != string(KindTooManyRedirects) {
+		t.Fatalf("unexpected data kind %v", payload.Data["kind"])
+	}
+	if !strings.Contains(payload.Message, "10") {
+		t.Fatalf("message %q should mention the limit", payload.Message)
+	}
+}
+
 func TestMethodNotFoundMessageIncludesMethod(t *testing.T) {
 	err := MethodNotFound("foo/bar")
 	if err.Code != CodeMethodNotFound {

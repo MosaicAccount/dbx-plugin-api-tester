@@ -50,6 +50,11 @@ const (
 	KindProto      Kind = "proto"
 	KindCanceled   Kind = "canceled"
 	KindInternal   Kind = "internal"
+	// KindTooManyRedirects 表示重定向次数超过上限。
+	//
+	// 它不是网络故障：请求本身是通的，只是跳转链太长。单独分类才能让前端提示
+	// "提高重定向上限或关闭跟随"，而不是把用户引到检查 DNS/证书这种错误方向。
+	KindTooManyRedirects Kind = "tooManyRedirects"
 )
 
 // ErrCanceled 是用户主动终止请求时写入 context 的取消原因。

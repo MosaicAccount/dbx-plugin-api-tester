@@ -14,6 +14,23 @@ export const BRIDGE_BODY_LIMIT = 1800000;
 export const NEW_FOLDER = "__new__";
 
 /**
+ * 集合导入 / 导出的限制，必须与 sidecar 的 internal/collection 保持一致。
+ *
+ * 前端提前检查文件大小只是为了不在超大文件上白花一次读取与解析；
+ * 条数与层级的硬判定仍在后端，两处数值要一起改。
+ */
+export const COLLECTION_FILE_LIMIT = 2 * 1024 * 1024;
+export const COLLECTION_REQUEST_LIMIT = 1000;
+export const COLLECTION_FOLDER_DEPTH_LIMIT = 16;
+/**
+ * 一次导入允许写进宿主存储的总字节数。
+ *
+ * 宿主存储整库约 1 MiB，历史记录与已有请求都在里面；导入是批量写入，
+ * 不在写之前收敛总量的话，最后几条会以"保存失败"的形式零散地暴露出来。
+ */
+export const IMPORT_TOTAL_LIMIT = 600 * 1024;
+
+/**
  * 导入 proto 文件的限制。
  *
  * 文件内容会随请求快照一起写进宿主存储（单值上限 256 KiB），所以前端比后端更早
@@ -93,7 +110,6 @@ export const BODY_TYPES = [
     icon: "M2.5 2.4h7v7.2h-7zM4.5 5h3M4.5 7h2",
     editor: "kv",
     contentType: "application/x-www-form-urlencoded",
-    custom: true,
   },
   {
     id: "multipart",
@@ -103,7 +119,6 @@ export const BODY_TYPES = [
     editor: "multipart",
     // boundary 必须由 sidecar 生成，界面不给自定义入口。
     contentType: "",
-    custom: false,
     generated: true,
   },
   {
@@ -113,7 +128,6 @@ export const BODY_TYPES = [
     icon: "M4.6 3.2 2.2 6l2.4 2.8M7.4 3.2 9.8 6 7.4 8.8",
     editor: "raw",
     contentType: "application/json",
-    custom: true,
   },
   {
     id: "text",
@@ -124,7 +138,6 @@ export const BODY_TYPES = [
     // 不带 charset 时部分服务端按 US-ASCII 解释，中文会乱码；JSON 规范默认 UTF-8，
     // 不加 charset 才是主流写法，所以只有纯文本类型显式声明。
     contentType: "text/plain; charset=utf-8",
-    custom: true,
   },
   {
     id: "xml",
@@ -133,7 +146,6 @@ export const BODY_TYPES = [
     icon: "M4.6 3.2 2.2 6l2.4 2.8M7.4 3.2 9.8 6 7.4 8.8",
     editor: "raw",
     contentType: "application/xml",
-    custom: true,
   },
   {
     id: "none",
@@ -142,7 +154,6 @@ export const BODY_TYPES = [
     icon: "M2.8 2.8h2.2v2.2h-2.2zM7 2.8h2.2v2.2h-2.2zM2.8 7h2.2v2.2h-2.2zM7 7h2.2v2.2h-2.2z",
     editor: "none",
     contentType: "",
-    custom: false,
   },
 ];
 
@@ -158,7 +169,13 @@ export function bodyTypeSpec(id) {
 export function normalizeBodyType(id) {
   return BODY_TYPE_IDS.includes(id) ? id : "none";
 }
-export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+/**
+ * 方法下拉里的常用动词。
+ *
+ * TRACE / CONNECT 也放进来：后端接受任意合法 token，界面却只列 7 种时，
+ * 这两种标准方法就永远没法新建。更冷门的方法用下拉里的「自定义方法」入口。
+ */
+export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"];
 export const PROTOCOLS = ["http", "grpc"];
 
 /** @returns {{ name: string, value: string, enabled: boolean }} */
@@ -256,6 +273,424 @@ export function normalizeKV(value) {
       enabled: item.enabled !== false,
     }));
   return rows.length ? rows : [blankKV()];
+}
+
+// ---------------------------------------------------------------------------
+// 变量与环境
+// ---------------------------------------------------------------------------
+//
+// 变量只在发送前展开一次，草稿 / 历史 / 已保存请求里保留 `{{name}}` 原文：
+// 换一个环境重放同一条请求才有意义。secret 只做界面掩码与导出跳过，宿主存储
+// 本身是明文键值（见 #7 的「待确认」）。
+
+/** 单个环境下变量的条数上限。 */
+export const VARIABLE_COUNT_LIMIT = 200;
+/** 单个变量值的字节上限（按 UTF-8 计）。 */
+export const VARIABLE_VALUE_LIMIT = 16 * 1024;
+/**
+ * 变量集整体的字节预算。
+ *
+ * 变量集写在一个宿主键里，宿主单值上限约 256 KiB；给草稿、索引、历史留出空间后
+ * 按 200 KiB 收敛。200 条 × 16 KiB 远超这个预算，所以必须在写入前检查：否则
+ * 界面显示"已保存"、重载后变量却少了一半。
+ */
+export const VARIABLES_BYTE_LIMIT = 200 * 1024;
+/** 合法变量名：字母数字与 `_ . -`，首尾空白在比较时忽略。 */
+export const VARIABLE_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
+/**
+ * `{{name}}` 标记。
+ *
+ * 内容不跨大括号，所以 JSON 正文里的嵌套结构不会被误当成变量；没有闭合的
+ * `{{` 也保持原文，不会把一个写了一半的模板吃掉。
+ */
+const VARIABLE_TOKEN = /\{\{([^{}]*)\}\}/g;
+
+/** 空变量集；旧数据加载后就用它，不报错。 */
+export function defaultVariables() {
+  return { globals: [], environments: [], activeEnvironmentId: "" };
+}
+
+/** @returns {{ name: string, value: string, enabled: boolean, secret: boolean }} */
+export function blankVariable() {
+  return { name: "", value: "", enabled: true, secret: false };
+}
+
+/**
+ * 归一化单批变量行。
+ *
+ * 默认丢掉既没有名字也没有值的空行（加载旧数据时清理存储）；`keepBlank` 用于
+ * 编辑期写入——用户刚点「新增变量」得到的就是一行空白，不能立刻又被归一化掉。
+ */
+export function normalizeVariableRows(value, options = {}) {
+  if (!Array.isArray(value)) return [];
+  const keepBlank = options.keepBlank === true;
+  const rows = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const name = item.name === undefined || item.name === null ? "" : String(item.name);
+    const text = item.value === undefined || item.value === null ? "" : String(item.value);
+    if (!keepBlank && !name.trim() && !text) continue;
+    rows.push({ name, value: text, enabled: item.enabled !== false, secret: item.secret === true });
+  }
+  return rows;
+}
+
+/**
+ * 归一化持久化的变量集合。
+ *
+ * 空环境名给一个占位名而不是丢弃：用户刚点了「新增环境」就去编辑变量时，
+ * 环境不该因为名字还空着而消失。activeEnvironmentId 指向不存在的环境时清空，
+ * 否则界面会显示一个选不中的环境。
+ */
+export function normalizeVariables(value, options = {}) {
+  const source = value && typeof value === "object" ? value : {};
+  const environments = [];
+  const seenIds = new Set();
+  for (const item of Array.isArray(source.environments) ? source.environments : []) {
+    if (!item || typeof item !== "object") continue;
+    let id = typeof item.id === "string" && item.id ? item.id : uid();
+    if (seenIds.has(id)) id = uid();
+    seenIds.add(id);
+    const name = String(item.name || "").trim() || `Environment ${environments.length + 1}`;
+    environments.push({ id, name, variables: normalizeVariableRows(item.variables, options) });
+  }
+  const active = typeof source.activeEnvironmentId === "string" ? source.activeEnvironmentId : "";
+  return {
+    globals: normalizeVariableRows(source.globals, options),
+    environments,
+    activeEnvironmentId: environments.some((env) => env.id === active) ? active : "",
+  };
+}
+
+/** 当前环境（没有选中时返回 null）。 */
+export function activeEnvironment(variables) {
+  const id = variables?.activeEnvironmentId;
+  if (!id) return null;
+  return (variables?.environments || []).find((env) => env.id === id) || null;
+}
+
+/**
+ * 展开用的变量表：全局在前、当前环境在后，后者覆盖同名的前者。
+ *
+ * 只收启用且名字合法的行：非法名在编辑器里已经报错，这里跳过它就等于
+ * "这条变量不会被 {{...}} 引用"，不会让一次发送因为一个写错的变量名而失败。
+ */
+export function activeVariables(variables) {
+  const map = new Map();
+  const add = (rows) => {
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || row.enabled === false) continue;
+      const name = String(row.name || "").trim();
+      if (!name || !VARIABLE_NAME_PATTERN.test(name)) continue;
+      map.set(name, row.value === undefined || row.value === null ? "" : String(row.value));
+    }
+  };
+  add(variables?.globals);
+  add(activeEnvironment(variables)?.variables);
+  return map;
+}
+
+/** 把一处文本里的 `{{name}}` 展开一次；返回展开结果与缺失的变量名。 */
+export function resolveTemplate(text, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  const source = typeof text === "string" ? text : text === undefined || text === null ? "" : String(text);
+  const missing = [];
+  const output = source.replace(VARIABLE_TOKEN, (whole, rawName) => {
+    const name = String(rawName).trim();
+    // 非法名不是变量引用（例如 JSON 里的 `{{ }}` 模板片段），原样保留。
+    if (!name || !VARIABLE_NAME_PATTERN.test(name)) return whole;
+    if (map.has(name)) return map.get(name);
+    if (!missing.includes(name)) missing.push(name);
+    return whole;
+  });
+  return { text: output, missing };
+}
+
+/**
+ * 把一段文本切成「普通文字 / 已定义变量 / 缺失变量」片段，供输入框上色。
+ *
+ * 与 `resolveTemplate` 共用同一套标记与变量名规则：片段里的 text 拼起来必须
+ * 和原文完全一致（高亮层靠它对齐输入框里的文字），所以非法或空标记原样留在
+ * 普通片段里，不做替换。
+ *
+ * @returns {{ text: string, name?: string, state?: "defined" | "missing" }[]}
+ */
+export function tokenizeTemplate(text, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  const source = String(text ?? "");
+  /** @type {{ text: string, name?: string, state?: "defined" | "missing" }[]} */
+  const segments = [];
+  let last = 0;
+  // 每次用新的正则：VARIABLE_TOKEN 是共享的全局正则，直接 matchAll 会被
+  // 上一次使用的 lastIndex 影响。
+  for (const match of source.matchAll(/\{\{([^{}]*)\}\}/g)) {
+    const name = String(match[1] || "").trim();
+    if (!name || !VARIABLE_NAME_PATTERN.test(name)) continue;
+    const start = match.index ?? 0;
+    if (start > last) segments.push({ text: source.slice(last, start) });
+    segments.push({ text: match[0], name, state: map.has(name) ? "defined" : "missing" });
+    last = start + match[0].length;
+  }
+  if (last < source.length) segments.push({ text: source.slice(last) });
+  return segments;
+}
+
+/** 汇总多处展开结果里的缺失变量，保持首次出现的顺序。 */
+function collectMissing(missing, result) {
+  for (const name of result.missing) if (!missing.includes(name)) missing.push(name);
+}
+
+/** 展开 HTTP 请求里可用于变量替换的字段，返回新对象（不修改入参）。 */
+export function resolveHttpTemplates(http, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  const source = http && typeof http === "object" ? http : {};
+  const missing = [];
+  const resolve = (value) => {
+    const result = resolveTemplate(value, map);
+    collectMissing(missing, result);
+    return result.text;
+  };
+  const resolveRows = (rows) =>
+    (Array.isArray(rows) ? rows : []).map((row) => {
+      if (!row || typeof row !== "object") return row;
+      return { ...row, name: resolve(row.name), value: resolve(row.value) };
+    });
+  // 只展开当前 bodyType 真正会用到的字段：切换类型后草稿里可能还留着上一份
+  // 正文（旧的 JSON / 旧表单行），它们不会被发送，却曾因为含缺失变量挡住请求。
+  const editor = bodyTypeSpec(normalizeBodyType(source.bodyType)).editor;
+  const usesRawBody = editor === "raw";
+  const usesFormRows = editor === "kv" || editor === "multipart";
+  return {
+    http: {
+      ...source,
+      url: resolve(source.url),
+      params: resolveRows(source.params),
+      headers: resolveRows(source.headers),
+      bodyText: usesRawBody ? resolve(source.bodyText) : source.bodyText,
+      formRows: usesFormRows ? resolveRows(source.formRows) : source.formRows,
+    },
+    missing,
+  };
+}
+
+/** 展开 gRPC 请求里可用于变量替换的字段（目标、metadata、消息）。 */
+export function resolveGrpcTemplates(grpc, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  const source = grpc && typeof grpc === "object" ? grpc : {};
+  const missing = [];
+  const resolve = (value) => {
+    const result = resolveTemplate(value, map);
+    collectMissing(missing, result);
+    return result.text;
+  };
+  const resolveRows = (rows) =>
+    (Array.isArray(rows) ? rows : []).map((row) => {
+      if (!row || typeof row !== "object") return row;
+      return { ...row, name: resolve(row.name), value: resolve(row.value) };
+    });
+  const messages = (Array.isArray(source.messages) ? source.messages : []).map((text) => resolve(text));
+  return { grpc: { ...source, target: resolve(source.target), metadata: resolveRows(source.metadata), messages }, missing };
+}
+
+/** 变量名的合法性；空串表示合法。 */
+export function variableNameIssue(name) {
+  const value = String(name ?? "").trim();
+  if (!value) return "empty";
+  if (!VARIABLE_NAME_PATTERN.test(value)) return "invalid";
+  return null;
+}
+
+/**
+ * 一批变量行的上限检查；没有问题返回 null。
+ *
+ * 只统计有名字的行：编辑器里刚加的空行不该占额度，否则点几下「新增」就到顶了。
+ */
+export function variableRowsIssue(rows, limit = VARIABLE_COUNT_LIMIT) {
+  const list = (Array.isArray(rows) ? rows : []).filter((row) => row && String(row.name || "").trim());
+  if (limit > 0 && list.length > limit) return { reason: "count", limit };
+  for (const row of list) {
+    if (byteLength(String(row.value ?? "")) > VARIABLE_VALUE_LIMIT) {
+      return { reason: "value", name: String(row.name || "").trim(), limit: VARIABLE_VALUE_LIMIT };
+    }
+  }
+  return null;
+}
+
+/**
+ * 变量集持久化后的字节数（口径与 `storage.set` 的取值一致）。
+ *
+ * 序列化失败返回 Infinity：宁可判成超限，也不要把一个写不进去的对象当成合法。
+ */
+export function variablesByteSize(variables) {
+  try {
+    return byteLength(JSON.stringify(variables ?? null));
+  } catch {
+    return Infinity;
+  }
+}
+
+/**
+ * 变量集是否超出单值预算；超出时返回 `{ reason, size, limit }`。
+ *
+ * 调用方在 update 之前用它拦住写入，保证"界面里的变量"与"存储里的变量"一致。
+ */
+export function variablesBudgetIssue(variables, limit = VARIABLES_BYTE_LIMIT) {
+  const size = variablesByteSize(variables);
+  if (Number.isFinite(size) && size <= limit) return null;
+  return { reason: "budget", size, limit };
+}
+
+/** 一批变量里重复出现的名字（第二个及之后），供编辑器提示。 */
+export function duplicateVariableNames(rows) {
+  const seen = new Set();
+  const duplicates = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const name = String(row?.name || "").trim();
+    if (!name) continue;
+    if (seen.has(name)) {
+      if (!duplicates.includes(name)) duplicates.push(name);
+      continue;
+    }
+    seen.add(name);
+  }
+  return duplicates;
+}
+
+/**
+ * 解析 Postman Environment JSON。
+ *
+ * 只认 `values: [{ key, value, enabled, type }]` 这一种形状；`type: "secret"`
+ * 映射成 secret，导出时默认跳过。解析不出 values 时返回 null，由调用方提示
+ * "不是 Postman 环境文件"，而不是静默生成一个空环境。
+ */
+export function parsePostmanEnvironment(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const values = Array.isArray(value.values) ? value.values : null;
+  if (!values) return null;
+  const variables = [];
+  for (const item of values) {
+    if (!item || typeof item !== "object") continue;
+    const name = String(item.key ?? item.name ?? "").trim();
+    if (!name) continue;
+    variables.push({
+      name,
+      value: item.value === undefined || item.value === null ? "" : String(item.value),
+      enabled: item.enabled !== false,
+      secret: String(item.type || "").toLowerCase() === "secret",
+    });
+  }
+  const name = String(value.name || "").trim();
+  return { name, variables };
+}
+
+/**
+ * 生成 Postman Environment JSON。
+ *
+ * `includeSecrets` 默认 false：环境文件经常被贴进工单或提交进仓库，
+ * secret 变量默认不落进导出物。
+ */
+export function postmanEnvironmentJson(name, rows, options = {}) {
+  const includeSecrets = options.includeSecrets === true;
+  const values = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = String(row?.name || "").trim();
+    if (!key) continue;
+    if (row.secret && !includeSecrets) continue;
+    values.push({
+      key,
+      value: row.value === undefined || row.value === null ? "" : String(row.value),
+      type: row.secret ? "secret" : "default",
+      enabled: row.enabled !== false,
+    });
+  }
+  return {
+    name: String(name || "").trim() || "Environment",
+    values,
+    _postman_variable_scope: "environment",
+  };
+}
+
+/** `.env` 里需要引号包裹的值：空白、引号、`#`、换行都会破坏裸值。 */
+function quoteEnvValue(value) {
+  const text = String(value ?? "");
+  if (!/[\s"'#\\]/.test(text)) return text;
+  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r/g, "\\r").replace(/\n/g, "\\n")}"`;
+}
+
+/** 生成 `.env` 文本；secret 默认跳过，注释行写明来源环境。 */
+export function envFileText(name, rows, options = {}) {
+  const includeSecrets = options.includeSecrets === true;
+  const lines = [`# ${String(name || "").trim() || "Environment"}`];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = String(row?.name || "").trim();
+    if (!key) continue;
+    if (row.secret && !includeSecrets) continue;
+    lines.push(`${key}=${quoteEnvValue(row.value)}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * 解析 `.env` 文本。
+ *
+ * README 一直承诺可以导入 `.env`，实现里却只有导出。这里补齐最小可用子集：
+ * 注释、空行、`export ` 前缀、单双引号、常见转义，以及未加引号时的行尾注释。
+ * 变量名沿用与模板一致的规则，非法名直接跳过而不是塞进环境。
+ *
+ * @returns {{ name: string, value: string, enabled: boolean, secret: boolean }[]}
+ */
+export function parseEnvFile(text) {
+  const rows = [];
+  const seen = new Set();
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    // `export` 后面可能跟多个空格或制表符，按空白切而不是固定 7 个字符。
+    const body = /^export\s+/.test(line) ? line.replace(/^export\s+/, "").trim() : line;
+    const separator = body.indexOf("=");
+    if (separator <= 0) continue;
+    const name = body.slice(0, separator).trim();
+    if (!name || !VARIABLE_NAME_PATTERN.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    rows.push({ name, value: parseEnvValue(body.slice(separator + 1)), enabled: true, secret: false });
+  }
+  return rows;
+}
+
+/**
+ * 去掉一层的引号并还原转义；未加引号时把 ` #` 之后当注释。
+ *
+ * 引号必须按键值本身判断，不能要求整段文本以引号结尾：`.env` 里常见
+ * `KEY="value" # 注释`，按结尾判断会把引号和注释一起吞进值里。
+ */
+function parseEnvValue(raw) {
+  const text = String(raw ?? "").trim();
+  if (text.startsWith('"')) {
+    const end = closingDoubleQuote(text);
+    if (end > 0) return unescapeEnvDouble(text.slice(1, end));
+  } else if (text.startsWith("'")) {
+    // 单引号在 shell 里是字面量，不做转义还原。
+    const end = text.indexOf("'", 1);
+    if (end > 0) return text.slice(1, end);
+  }
+  const comment = text.indexOf(" #");
+  return (comment >= 0 ? text.slice(0, comment) : text).trim();
+}
+
+/** 双引号值里跳过 `\"` 找闭合引号；返回 -1 表示没有闭合。 */
+function closingDoubleQuote(text) {
+  for (let index = 1; index < text.length; index += 1) {
+    if (text[index] === "\\") {
+      index += 1;
+      continue;
+    }
+    if (text[index] === '"') return index;
+  }
+  return -1;
+}
+
+function unescapeEnvDouble(value) {
+  return value.replace(/\\(["\\nrt])/g, (whole, escape) => ({ '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" })[escape] ?? whole);
 }
 
 /**
@@ -619,6 +1054,10 @@ export function contentTypeForBody(bodyType) {
 export function buildRequestUrl(rawUrl, params) {
   const raw = String(rawUrl || "").trim();
   if (!raw) return null;
+  // 空 host 会被 `new URL` 静默改写语义：`new URL("https:///v1/pets")` 的 host 变成
+  // "v1"，请求就发到了 v1 这台主机。先按字面检查 authority，再交给 URL 解析。
+  const authority = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(raw);
+  if (!authority || !authority[1].trim()) return null;
   let parsed;
   try {
     parsed = new URL(raw);
@@ -630,7 +1069,9 @@ export function buildRequestUrl(rawUrl, params) {
     if (row.enabled === false) continue;
     const name = String(row.name || "").trim();
     if (!name) continue;
-    parsed.searchParams.append(name, row.value);
+    // 缺失的值归一成空串：直接把 undefined 交给 URLSearchParams 会生成 `?a=undefined`。
+    const value = row.value === undefined || row.value === null ? "" : row.value;
+    parsed.searchParams.append(name, value);
   }
   return parsed.toString();
 }
@@ -804,6 +1245,69 @@ export function byteLength(text) {
 export function truncate(text, limit) {
   const value = String(text || "");
   return value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
+}
+
+/** 支持导入的集合文件扩展名（JSON / YAML）。 */
+export function isCollectionFileName(name) {
+  return /\.(json|ya?ml)$/i.test(String(name || "").trim());
+}
+
+/**
+ * 警告 / 跳过原因到文案键的映射。
+ *
+ * 后端只返回稳定的 code 与定位信息，文案在前端翻译；新增 code 时这里和
+ * internal/collection 里的常量要同步。
+ */
+export const COLLECTION_NOTICE_KEYS = {
+  externalRef: "noticeExternalRef",
+  circularRef: "noticeCircularRef",
+  missingRef: "noticeMissingRef",
+  refsUnresolved: "noticeRefsUnresolved",
+  webhooksIgnored: "noticeWebhooksIgnored",
+  missingServer: "noticeMissingServer",
+  authPlaceholder: "noticeAuthPlaceholder",
+  unsupportedAuth: "noticeUnsupportedAuth",
+  unsupportedBody: "noticeUnsupportedBody",
+  unsupportedHeaders: "noticeUnsupportedHeaders",
+  multipartFilesDropped: "noticeMultipartFilesDropped",
+  folderVariablesIgnored: "noticeFolderVariablesIgnored",
+  missingCollectionVariable: "noticeMissingCollectionVariable",
+  skippedProtocol: "noticeSkippedProtocol",
+  unsupportedMethod: "noticeUnsupportedMethod",
+  invalidUrl: "noticeInvalidUrl",
+  duplicateOperation: "noticeDuplicateOperation",
+  duplicateServer: "noticeDuplicateServer",
+  invalidJsonBody: "noticeInvalidJsonBody",
+  tooDeep: "noticeTooDeep",
+  // 0.1.4 新增：server 变量缺默认值、Postman 路径变量缺值、body 与表单冲突。
+  missingServerVariable: "noticeMissingServerVariable",
+  missingPathVariable: "noticeMissingPathVariable",
+  bodyIgnored: "noticeBodyIgnored",
+};
+
+/** 集合格式到文案键的映射，供预览面板显示本地化名称。 */
+export const COLLECTION_FORMAT_KEYS = {
+  openapi3: "formatOpenAPI",
+  openapi31: "formatOpenAPI31",
+  swagger2: "formatSwagger",
+  postman: "formatPostman",
+};
+
+/** 取一条提示的文案键；未知 code 回退到通用条目，至少不显示裸英文 code。 */
+export function collectionNoticeKey(code) {
+  return COLLECTION_NOTICE_KEYS[code] || "noticeOther";
+}
+
+/** 把任意名称收敛成安全文件名：去掉路径分隔符、控制字符与首部点号。 */
+export function safeFileName(value, fallback = "export") {
+  const name = String(value || "")
+    .trim()
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/^\.+/, "")
+    .slice(0, 80)
+    .trim();
+  return name || fallback;
 }
 
 export function formatBytes(bytes) {
@@ -1041,6 +1545,36 @@ export function toSnapshot(state) {
   };
 }
 
+/**
+ * 把历史记录收缩到单条存储上限以内。
+ *
+ * 历史的价值一半在"发过什么请求"（方法、URL、头），正文只是附录：超过宿主单值
+ * 上限时先砍正文并标记 truncated，让这条记录仍然可查；砍完还超限（例如 metadata
+ * 极长）就交给调用方跳过并提示。绝不静默丢弃。
+ *
+ * @returns {{ payload: any, truncated: boolean, size: number }}
+ */
+export function fitHistoryPayload(payload, limit = SAVE_LIMIT) {
+  let size = 0;
+  try {
+    size = byteLength(JSON.stringify(payload));
+  } catch {
+    size = Infinity;
+  }
+  if (Number.isFinite(size) && size <= limit) return { payload, truncated: false, size };
+
+  const trimmed = { ...payload, historyTruncated: true };
+  if (payload?.http) trimmed.http = { ...payload.http, bodyText: "", formRows: [] };
+  if (payload?.grpc) trimmed.grpc = { ...payload.grpc, messages: [] };
+  let trimmedSize = 0;
+  try {
+    trimmedSize = byteLength(JSON.stringify(trimmed));
+  } catch {
+    trimmedSize = Infinity;
+  }
+  return { payload: trimmed, truncated: true, size: trimmedSize };
+}
+
 /** 侧栏显示的一行摘要。 */
 export function summarize(payload, untitled) {
   if (payload.protocol === "grpc") {
@@ -1104,6 +1638,43 @@ export function protocolTone(protocol) {
 export function methodTone(method) {
   const value = String(method || "").trim().toUpperCase();
   return HTTP_METHODS.includes(value) ? value.toLowerCase() : "other";
+}
+
+/** 合法 HTTP 方法 token：与后端 validHTTPMethod 同一条规则（1-32 个字母/数字/连字符）。 */
+export const METHOD_TOKEN_PATTERN = /^[A-Z0-9-]{1,32}$/;
+
+/**
+ * 校验用户手填的方法名；合法返回 null。
+ *
+ * 后端接受任意合法 token，界面却只列常用动词，所以需要这个入口补上 TRACE、
+ * PROPFIND 这类方法。非法值在这里就拦住，不要留到发送时才变成网络错误。
+ */
+export function methodTokenIssue(value) {
+  const method = String(value ?? "").trim().toUpperCase();
+  if (!method) return "empty";
+  if (!METHOD_TOKEN_PATTERN.test(method)) return "invalid";
+  return null;
+}
+
+/** 把用户输入的方法名收敛成发送用的写法。 */
+export function normalizeMethod(value) {
+  return String(value ?? "").trim().toUpperCase();
+}
+
+/**
+ * 名称里已经带了动词时把它去掉，避免"标签 + 名称"重复成 `GET GET /download`。
+ *
+ * 只有前缀和实际方法一致才去（名称写成 GET 但方法是 POST 时不动，否则会误导）；
+ * 去掉后为空也保留原文，不动用户起的名字。
+ */
+export function stripMethodPrefix(name, method) {
+  const text = String(name || "").trim();
+  const verb = String(method || "").trim();
+  if (!verb) return text;
+  const prefix = `${verb} `;
+  if (!text.toLowerCase().startsWith(prefix.toLowerCase())) return text;
+  const rest = text.slice(prefix.length).trim();
+  return rest || text;
 }
 
 /**
@@ -1181,6 +1752,7 @@ export function describeErrorKind(error) {
   const text = String(error?.message || error || "").toLowerCase();
   if (!text) return "";
   if (text.includes("canceled") || text.includes("cancelled")) return "canceled";
+  if (text.includes("too many redirects") || text.includes("stopped after")) return "tooManyRedirects";
   if (text.includes("timed out") || text.includes("timeout") || text.includes("deadline")) return "timeout";
   if (text.includes("certificate") || text.includes("x509") || text.includes("tls") || text.includes("handshake")) return "tls";
   if (text.includes("reflection")) return "reflection";
@@ -1202,6 +1774,8 @@ export const ERROR_HINT_KEYS = {
   proto: "hintProto",
   // 下载专用的分类：非 2xx 由 download/start 直接 reject，响应体没有保存。
   status: "hintStatus",
+  // 重定向次数超过上限：不是网络故障，提示要指向"调高上限或关掉跟随"。
+  tooManyRedirects: "hintTooManyRedirects",
 };
 
 export function errorMessage(error, fallback) {

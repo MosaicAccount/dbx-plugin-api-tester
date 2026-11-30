@@ -3,6 +3,7 @@ package grpctool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -11,9 +12,11 @@ import (
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
 	"github.com/jlian/dbx-plugin-api-tester/internal/values"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 )
 
 const healthService = "grpc.health.v1.Health"
@@ -295,4 +298,35 @@ func findMethodInfo(methods []MethodInfo, name string) *MethodInfo {
 		}
 	}
 	return nil
+}
+
+// TestGRPCTLSErrorClassification 固定"证书问题要归 tls，而不是笼统的连接失败"。
+//
+// 自签证书且没勾"跳过校验"时，gRPC 把原因包在 Unavailable 状态里；只看状态码
+// 会得到 connection，前端于是提示"连接失败"，把用户引向地址 / 端口排查。
+func TestGRPCTLSErrorClassification(t *testing.T) {
+	handshake := status.Error(
+		codes.Unavailable,
+		`connection error: desc = "transport: authentication handshake failed: x509: certificate signed by unknown authority"`,
+	)
+	if failure := grpcReflectionError(handshake); failure.Kind != apperr.KindTLS {
+		t.Fatalf("reflection error kind = %q (want tls): %s", failure.Kind, failure.Message)
+	}
+	if failure := grpcConnectionError(errors.New("x509: certificate signed by unknown authority")); failure.Kind != apperr.KindTLS {
+		t.Fatalf("connection error kind = %q (want tls)", failure.Kind)
+	}
+	if failure := streamConnectError(errors.New("tls: failed to verify certificate")); failure.Kind != apperr.KindTLS {
+		t.Fatalf("stream connect error kind = %q (want tls)", failure.Kind)
+	}
+	if failure := grpcSessionError(status.Error(codes.Unavailable, "transport: authentication handshake failed: x509: unknown authority")); failure.Kind != apperr.KindTLS {
+		t.Fatalf("session error kind = %q (want tls)", failure.Kind)
+	}
+
+	// 对照组：真正的连接失败仍然是 connection，超时仍然是 timeout。
+	if failure := grpcReflectionError(status.Error(codes.Unavailable, "connection refused")); failure.Kind != apperr.KindConnection {
+		t.Fatalf("plain connection failure was misclassified: %q", failure.Kind)
+	}
+	if failure := grpcReflectionError(status.Error(codes.DeadlineExceeded, "deadline exceeded")); failure.Kind != apperr.KindTimeout {
+		t.Fatalf("timeout was misclassified: %q", failure.Kind)
+	}
 }

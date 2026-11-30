@@ -33,10 +33,13 @@ test("注册表：每种类型都有编辑器与分组，multipart 标记为生�
   for (const spec of BODY_TYPES) {
     assert.ok(["none", "raw", "kv", "multipart"].includes(spec.editor), `${spec.id} 的 editor 非法`);
     assert.ok(spec.group, `${spec.id} 缺分组`);
-    assert.equal(typeof spec.custom, "boolean", `${spec.id} 缺 custom 标记`);
+    assert.equal(typeof spec.editor, "string", `${spec.id} 缺 editor 标记`);
+    assert.equal(typeof spec.contentType, "string", `${spec.id} 缺 contentType`);
   }
   assert.equal(bodyTypeSpec("multipart").generated, true);
-  assert.equal(bodyTypeSpec("multipart").custom, false);
+  // multipart 的 Content-Type 由 sidecar 生成（带 boundary），注册表里必须为空。
+  assert.equal(bodyTypeSpec("multipart").generated, true);
+  assert.equal(bodyTypeSpec("multipart").contentType, "");
   assert.equal(bodyTypeSpec("form").generated, undefined);
 });
 

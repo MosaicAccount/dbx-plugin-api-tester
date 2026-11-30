@@ -18,8 +18,9 @@
     clampNumber,
     normalizeBodyType,
     buildRequestUrl,
+    resolveTemplate,
   } from "../lib/model.js";
-  import { addFormRow, clearBodyIssue, patchHttp, sendHttp, showToast } from "../lib/store.js";
+  import { addFormRow, clearBodyIssue, patchHttp, sendHttp, showToast, state as appState } from "../lib/store.js";
 
   /**
    * @type {{
@@ -33,10 +34,20 @@
 
   let tab = $state("params");
 
+  /**
+   * 「实际 URL」预览：先按当前环境展开变量，再合并启用的查询参数。
+   *
+   * 变量没定义时退回模板原文（并保留 `{{name}}` 原样），这样这一行仍然能看出
+   * 将要请求哪个地址，而不是整行变空。
+   */
   const effectiveUrl = $derived.by(() => {
-    const raw = http.url.trim();
+    const raw = resolveTemplate(http.url, $appState.variables).text.trim();
     if (!raw) return "";
-    return buildRequestUrl(raw, http.params) || raw;
+    const built = buildRequestUrl(raw, http.params);
+    if (!built) return raw;
+    // URL 序列化会把还留在模板里的 `{` / `}` 转成 %7B / %7D：预览里还原成花括号，
+    // 让人一眼看出"这里是一个还没定义的变量"，而不是一串百分号编码。
+    return built.replace(/%7B%7B/gi, "{{").replace(/%7D%7D/gi, "}}");
   });
   /**
    * 下拉选项全部来自注册表：分组标题的图标（12×12 viewBox 的单条 path，由 SelectMenu
