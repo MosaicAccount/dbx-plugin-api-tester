@@ -16,6 +16,10 @@
   内容不写草稿/历史，重新打开请求后需要重新选择
 - 超时、跟随/禁用重定向、跳过 TLS 校验（仅建议用于开发服务器）
 - 发送后可以点「终止」立即停止请求；到达超时时间也会自动停止，超时值支持全局默认 + 单请求覆盖
+- **SSE**：响应 `Content-Type` 为 `text/event-stream` 时自动切成事件流视图，按 `event` / `id` /
+  多行 `data` 逐条展示（含 `retry`、单事件 1 MB 截断、时间线 400 条上限）；发送按钮换成「终止」，
+  断开后说明原因（服务端关闭 / 主动终止 / 空闲 / 超时 / 读失败）。GET、POST 都能返回事件流，
+  不需要单独选协议
 - 响应状态、耗时、大小、响应头、重定向链
 - JSON 响应自动格式化并语法高亮；非文件响应超过展示上限时提示截断（展示用上限，不影响下载）
 - 文件响应（二进制正文，或带 `Content-Disposition: attachment`）不在顶部标「已截断」：被展示
@@ -102,6 +106,8 @@
 5. 响应是文件（二进制正文，或带 `Content-Disposition: attachment`）时，**响应体 / 响应头**
    标签行右侧会出现下载图标：点它会弹出系统保存对话框，之后边收边写；下载过程中图标换成
    进度条与 **取消下载**，保存下来的字节与服务端返回的完全一致（不会自动解压 gzip）
+6. 服务端返回 `text/event-stream` 时，响应区自动切成事件流：逐条显示事件名、序号、id 与大小；
+   发送按钮换成 **终止**，断开后状态行会说明原因。不需要提前选协议，GET / POST 都可以
 
 ### gRPC
 
@@ -147,8 +153,10 @@ backend/
   internal/apperr/       # 统一错误码与错误分类
   internal/values/       # 跨包共用类型
   internal/inflight/     # 进行中请求的 requestId -> 取消函数注册表
-  internal/httptool/     # HTTP 请求执行
+  internal/httptool/     # HTTP 请求执行与流式响应（事件流由 http/send 自动识别）
   internal/grpctool/     # gRPC 反射、proto 文件编译、动态编解码与调用
+  internal/ssetool/      # SSE 事件解析、会话与结束原因
+  internal/streamq/      # 会话读协程 → wait 的有界消息队列
   internal/collection/   # OpenAPI / Swagger / Postman 集合解析与生成
   internal/rpc/          # JSON-RPC 分发与方法登记
   sdk/                   # 随插件 CLI 0.1.10 分发的 DBX Go SDK（见下）
