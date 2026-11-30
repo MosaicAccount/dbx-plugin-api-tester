@@ -645,7 +645,8 @@ export function parseEnvFile(text) {
   for (const rawLine of String(text ?? "").split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
-    const body = line.startsWith("export ") ? line.slice(7).trim() : line;
+    // `export` 后面可能跟多个空格或制表符，按空白切而不是固定 7 个字符。
+    const body = /^export\s+/.test(line) ? line.replace(/^export\s+/, "").trim() : line;
     const separator = body.indexOf("=");
     if (separator <= 0) continue;
     const name = body.slice(0, separator).trim();
@@ -656,20 +657,40 @@ export function parseEnvFile(text) {
   return rows;
 }
 
-/** 去掉一层的引号并还原转义；未加引号时把 ` #` 之后当注释。 */
+/**
+ * 去掉一层的引号并还原转义；未加引号时把 ` #` 之后当注释。
+ *
+ * 引号必须按键值本身判断，不能要求整段文本以引号结尾：`.env` 里常见
+ * `KEY="value" # 注释`，按结尾判断会把引号和注释一起吞进值里。
+ */
 function parseEnvValue(raw) {
   const text = String(raw ?? "").trim();
-  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-    return text
-      .slice(1, -1)
-      .replace(/\\(["\\nrt])/g, (whole, escape) => ({ '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" })[escape] ?? whole);
-  }
-  if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) {
+  if (text.startsWith('"')) {
+    const end = closingDoubleQuote(text);
+    if (end > 0) return unescapeEnvDouble(text.slice(1, end));
+  } else if (text.startsWith("'")) {
     // 单引号在 shell 里是字面量，不做转义还原。
-    return text.slice(1, -1);
+    const end = text.indexOf("'", 1);
+    if (end > 0) return text.slice(1, end);
   }
   const comment = text.indexOf(" #");
   return (comment >= 0 ? text.slice(0, comment) : text).trim();
+}
+
+/** 双引号值里跳过 `\"` 找闭合引号；返回 -1 表示没有闭合。 */
+function closingDoubleQuote(text) {
+  for (let index = 1; index < text.length; index += 1) {
+    if (text[index] === "\\") {
+      index += 1;
+      continue;
+    }
+    if (text[index] === '"') return index;
+  }
+  return -1;
+}
+
+function unescapeEnvDouble(value) {
+  return value.replace(/\\(["\\nrt])/g, (whole, escape) => ({ '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" })[escape] ?? whole);
 }
 
 /**

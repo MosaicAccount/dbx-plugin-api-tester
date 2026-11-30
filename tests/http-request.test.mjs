@@ -125,6 +125,12 @@ test(".env 解析：注释、空行、引号、转义、等号与中文（P2-01�
     "WITH_EQUALS=a=b=c",
     "CHINESE=你好",
     "COMMENTED=value # 行尾注释",
+    // 引号值后面的行尾注释很常见：不能把引号和注释一起吞进值里。
+    'QUOTED_COMMENT="quoted value" # 注释',
+    "SINGLE_COMMENT='quoted value' # 注释",
+    'HASH_IN_QUOTE="a # b" # 尾注释',
+    'ESCAPED_QUOTE="say \\"hi\\"" # 注释',
+    "export\tTABBED=ok",
     "INVALID NAME=skip",
     "=no-name",
     "DUP=first",
@@ -143,6 +149,11 @@ test(".env 解析：注释、空行、引号、转义、等号与中文（P2-01�
   assert.equal(byName.WITH_EQUALS, "a=b=c");
   assert.equal(byName.CHINESE, "你好");
   assert.equal(byName.COMMENTED, "value");
+  assert.equal(byName.QUOTED_COMMENT, "quoted value");
+  assert.equal(byName.SINGLE_COMMENT, "quoted value");
+  assert.equal(byName.HASH_IN_QUOTE, "a # b");
+  assert.equal(byName.ESCAPED_QUOTE, 'say "hi"');
+  assert.equal(byName.TABBED, "ok");
   assert.ok(!("INVALID NAME" in byName));
   assert.equal(byName.DUP, "first");
   // 每一行都按"启用、非 secret"导入。
