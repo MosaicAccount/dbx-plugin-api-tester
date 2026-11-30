@@ -58,10 +58,14 @@
 - 缺失变量在发送前拦下并逐条点名，不会把 `{{name}}` 原样发出去
 - `secret` 变量在列表与编辑器中掩码（可临时显示），导出时默认跳过；值不写进历史记录
 - 导入 / 导出 Postman Environment JSON 与 `.env`
-- 导入 OpenAPI 3.x（JSON / YAML）、Swagger 2.0（JSON / YAML）与 Postman Collection v2.1：
-  先预览目录、请求、警告与跳过项，选目标目录与同名冲突策略后整批写入；集合级变量自动建成环境
-- 导出为 OpenAPI 3.0（`openapi.json` / `openapi.yaml`，OAS §4.3 建议的根文档名）、Swagger 2.0（`swagger.json` / `swagger.yaml`）
-  或 Postman v2.1（`<集合名>.postman_collection.json`，Postman 官方导出名）：范围用带多选框的目录树选，可全选、勾一个或多个目录、或精确到某几条接口；
+- 导入 OpenAPI 3.0 / 3.1、Swagger 2.0（JSON / YAML）与 Postman Collection v2.1：格式自动识别，
+  先预览目录、请求、警告与跳过项，选目标目录与同名冲突策略后整批写入；集合级变量自动建成环境。
+  OpenAPI 3.1 的 `webhooks` 只提示、不导入（它们是服务端回调，不是可主动发送的请求）
+- multipart 正文保留编码与文本字段；文件内容写不进集合文件，导入后按提示手动选择文件
+  （导出时 OpenAPI 写 `format: binary` 占位、Postman 写 `formdata` 文件字段，往返不丢字段）
+- 导出先选 OpenAPI 或 Postman；OpenAPI 下再选 3.0（`openapi.json` / `openapi.yaml`，OAS §4.3 建议的根文档名）、
+  3.1（同为 `openapi.*`，根文档版本写 3.1.0）或 Swagger 2.0（`swagger.json` / `swagger.yaml`），
+  Postman 为 v2.1（`<集合名>.postman_collection.json`，Postman 官方导出名）：范围用带多选框的目录树选，可全选、勾一个或多个目录、或精确到某几条接口；
   还能顺便带上一个环境（Postman 写成集合变量，OpenAPI / Swagger 写进 `x-dbx-variables` 扩展字段，敏感变量一律不导出）；
   gRPC 请求会被跳过并在结果里列出；导出优先落成文件（原生保存 → 浏览器下载 → 剪贴板依次兜底）
 - 导入上限：文件 ≤ 2 MB、请求 ≤ 1000、目录 ≤ 16 层；整批成功或整批不写，取消导入不落库

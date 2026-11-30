@@ -7,7 +7,7 @@
 | 层 | 选型 | 说明 |
 | --- | --- | --- |
 | 前端 | Svelte 5（runes）+ Vite 7 | 官方 `svelte` 模板同款；产物由 Vite 构建到 `ui/` |
-| 后端 | Go 1.22 + 官方 DBX Go SDK | 以 sidecar 形式运行，stdio-jsonl JSON-RPC |
+| 后端 | Go 1.22 + 官方 DBX Go SDK | 以 sidecar 形式运行，stdio-jsonl JSON-RPC；OpenAPI / Swagger 解析自研，不引第三方 spec 库 |
 | 样式 | 原生 CSS + DBX 主题 token | 不引入 UI 框架或 CSS-in-JS，见 `src/styles.css` |
 
 选框架的硬约束来自宿主：DBX 会把 `ui/index.html` 引用的入口脚本与样式表**内联**进沙箱
@@ -37,7 +37,7 @@ backend/
   internal/values/     跨包共用类型（KeyValue、快照与集合导入导出契约）
   internal/httptool/   HTTP 请求执行
   internal/grpctool/   gRPC 反射、proto 文件编译、动态编解码与调用
-  internal/collection/ OpenAPI / Swagger / Postman 解析与生成（YAML + $ref）
+  internal/collection/ OpenAPI / Swagger / Postman 解析与生成（自研；3.0/3.1 共用映射）
   internal/rpc/        JSON-RPC 分发、方法名登记、参数解码
   sdk/                 官方 Go SDK 固定副本，非升级任务不要改
 scripts/              发布辅助脚本（不参与打包）
@@ -81,6 +81,11 @@ assets/plugin.svg
 - **集合解析只返回计划，不碰存储**：`internal/collection` 负责文件 ↔ 计划 / 文档，
   UI 预览确认后才写宿主存储；警告与跳过项用 `{ code, path, detail }` 返回，
   文案在前端 `COLLECTION_NOTICE_KEYS` 里翻译，不要把英文提示写进后端。
+- **OpenAPI / Swagger 解析自己实现**：`openapi.go` 里 3.0 与 3.1 共用同一套映射，3.1 只在入口
+  做规范化（type 数组、数值边界、`$ref` 兄弟字段、`const`/`prefixItems`）；Swagger 2.0 单独解析，
+  但复用参数落位、认证、示例生成这些辅助函数。不要再引入第三方 spec 解析库：Go 生态里可用的
+  版本都要求更高的 Go，和官方 SDK 的 1.22 基线冲突。
+- **Go 版本跟官方 DBX SDK 对齐（1.22）**：不要为了某个库去抬工具链；依赖升级前先看它要求的最低 Go。
 - 插件 ID 固定 `com.jlian.apitester`；改版本时同步 `manifest.json` 与 `backend/main.go`。
 
 ## 验证
