@@ -60,10 +60,20 @@
   // 文件名按各自规范的约定：OpenAPI / Swagger 的根文档就叫 openapi.* / swagger.*，
   // Postman 官方导出名是 <集合名>.postman_collection.json。
   const extension = $derived(syntax === "yaml" ? ".yaml" : ".json");
-  const formatItems = $derived([
-    { value: "openapi3", label: t("formatOpenAPI"), hint: `openapi${extension}` },
-    { value: "swagger2", label: t("formatSwagger"), hint: `swagger${extension}` },
-    { value: "postman", label: t("formatPostman"), hint: ".postman_collection.json" },
+  /** 顶层只有两族；OpenAPI 族在下面再选具体版本。 */
+  const family = $derived(target === "postman" ? "postman" : "openapi");
+  const formatFamilies = $derived([
+    {
+      value: "openapi",
+      label: t("formatFamilyOpenAPI"),
+      hint: target === "swagger2" ? `swagger${extension}` : `openapi${extension}`,
+    },
+    { value: "postman", label: t("formatFamilyPostman"), hint: ".postman_collection.json" },
+  ]);
+  const openapiTargets = $derived([
+    { value: "openapi3", label: t("formatOpenAPI") },
+    { value: "openapi31", label: t("formatOpenAPI31") },
+    { value: "swagger2", label: t("formatSwagger") },
   ]);
 
   const environmentItems = $derived([
@@ -226,7 +236,13 @@
     onclose?.();
   }
 
-  function pickFormat(value) {
+  function pickFamily(value) {
+    if (family === value) return;
+    target = value === "postman" ? "postman" : "openapi3";
+    onclearresult?.();
+  }
+
+  function pickTarget(value) {
     if (target === value) return;
     target = value;
     onclearresult?.();
@@ -265,21 +281,34 @@
     <section class="export-section" aria-labelledby="export-format-label">
       <span class="export-section-title" id="export-format-label">{t("exportFormat")}</span>
       <div class="export-formats" role="radiogroup" aria-labelledby="export-format-label">
-        {#each formatItems as item (item.value)}
+        {#each formatFamilies as item (item.value)}
           <button
             class="export-format"
-            class:is-active={target === item.value}
+            class:is-active={family === item.value}
             type="button"
             role="radio"
-            aria-checked={target === item.value}
-            onclick={() => pickFormat(item.value)}
+            aria-checked={family === item.value}
+            onclick={() => pickFamily(item.value)}
           >
             <span class="export-format-name">{item.label}</span>
             <span class="export-format-hint">{item.hint}</span>
           </button>
         {/each}
       </div>
-      {#if target !== "postman"}
+      {#if family === "openapi"}
+        <div class="export-subformats" role="radiogroup" aria-label={t("exportSpecVersion")}>
+          <span class="hint">{t("exportSpecVersion")}</span>
+          {#each openapiTargets as item (item.value)}
+            <button
+              class="export-syntax-item"
+              class:is-active={target === item.value}
+              type="button"
+              role="radio"
+              aria-checked={target === item.value}
+              onclick={() => pickTarget(item.value)}
+            >{item.label}</button>
+          {/each}
+        </div>
         <div class="export-syntax">
           <span class="hint">{t("exportFileSyntax")}</span>
           {#each ["json", "yaml"] as option (option)}

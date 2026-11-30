@@ -3255,8 +3255,21 @@ dialog.modal-backdrop::backdrop {
 /* 格式选择：几张并排的卡片，选中时描边 + 淡底，比下拉框少一次点击。 */
 .export-formats {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 8px;
+}
+
+.export-subformats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.export-subformats .hint {
+  margin: 0 2px 0 0;
+  font-size: 10.5px;
 }
 
 .export-format {
