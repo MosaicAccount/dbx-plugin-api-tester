@@ -744,13 +744,6 @@ textarea {
   transition: opacity 0.12s ease;
 }
 
-.side-hint {
-  margin: 0 14px 4px;
-  color: var(--muted);
-  font-size: 10.5px;
-  line-height: 1.35;
-}
-
 .side-foot {
   border-top: 1px solid var(--border);
   padding: 8px 14px;

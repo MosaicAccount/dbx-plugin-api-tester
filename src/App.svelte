@@ -764,10 +764,6 @@
           onDragChange={(next) => (dragState = next)}
         />
       </div>
-      <!-- 拖拽是隐式交互，需要一句提示让用户发现它。 -->
-      {#if $appState.savedIndex.length > 0}
-        <p class="side-hint hint">{t("dragHint")}</p>
-      {/if}
 
       {#if !$layoutStore.historyCollapsed && $appState.historyIndex.length > 0}
         <!-- 分隔条是可用方向键调整的 widget：和请求/响应分栏一样用 slider 角色暴露当前占比。 -->
