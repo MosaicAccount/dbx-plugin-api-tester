@@ -210,7 +210,9 @@
   }
 
   function applyImported(entry) {
-    const content = String(entry?.content || "");
+    // 去掉 UTF-8 BOM：Windows 编辑器保存的 JSON 常带 BOM，JSON.parse 会直接失败，
+    // 用户看到的是"不是环境文件"这种误导性提示。
+    const content = String(entry?.content || "").replace(/^\uFEFF/, "");
     // 读不出来时两类文件都归为"导入失败"，用户能做的动作相同。
     if (entry?.error || !content.trim()) {
       showToast(t("environmentImportInvalid"), "error");
