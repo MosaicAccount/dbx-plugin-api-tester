@@ -4,10 +4,10 @@
   "icon": "assets/plugin.svg",
   "tags": ["api", "http", "grpc", "testing"],
   "permissions": ["host.storage"],
-  "source": "https://github.com/MosaicAccount/dbx-plugin-api-tester/tree/v0.1.3",
+  "source": "https://github.com/MosaicAccount/dbx-plugin-api-tester/tree/v0.1.4",
   "homepage": "https://github.com/MosaicAccount/dbx-plugin-api-tester",
   "license": "MIT",
-  "releaseNotes": "Form and Multipart Form are now separate request body types sharing one text/file row editor: upload files directly, several per field name, streamed to the sidecar in chunks (1 GB per file, 5 GB total), with Content-Type and boundary generated when sending. Binary responses and Content-Disposition attachments download while they stream, unaffected by the display limit, with a real total size, a cancel action, and no save for non-2xx. A new Actual Request tab shows exactly what was sent; JSON bodies are validated before sending with line and column; text bodies default to charset=utf-8; binary responses render as a file card instead of base64.",
+  "releaseNotes": "Global variables and multiple environments arrive: {{var}} templates in HTTP URLs, query strings, headers and bodies, and in gRPC targets, metadata and messages, are expanded before sending; undefined variables are named and blocked instead of being sent literally; secret values stay masked; and environments import from Postman environment JSON or .env and export back to either format. Collections now import from OpenAPI 3.0/3.1, Swagger 2.0 (JSON or YAML) and Postman v2.1 with a preview of folders, requests and skipped items, duplicate handling that never overwrites, and limits of 2 MB and 1000 requests; the whole sidebar, a folder or a single request exports to OpenAPI 3.0 or Postman v2.1, with gRPC requests skipped and reported. HTTP failures now tell invalid input apart from redirect, network, DNS, TLS and timeout problems, gRPC certificate errors are classified as TLS instead of connection, text responses are decoded by charset (GBK/GB18030/Latin-1), and CONNECT tunnel requests no longer time out while waiting for a response body.",
   "localizations": {
     "zh-CN": {
       "name": "API 调试台",
