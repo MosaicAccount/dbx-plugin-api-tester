@@ -1451,7 +1451,8 @@ export function applySnapshot(snapshot, settings) {
   };
   if (!snapshot || typeof snapshot !== "object") return next;
 
-  if (snapshot.protocol === "http" || snapshot.protocol === "grpc") next.protocol = snapshot.protocol;
+  // 旧版本把 SSE 存成独立协议；配置就是 http 那一块，直接按 HTTP 加载。
+  if (snapshot.protocol === "grpc") next.protocol = "grpc";
 
   const http = snapshot.http && typeof snapshot.http === "object" ? snapshot.http : {};
   const rawBodyType = typeof http.bodyType === "string" ? http.bodyType : "none";
@@ -1624,10 +1625,15 @@ export function entryMethod(item) {
 }
 
 /**
- * 协议标签色名：HTTP 与 gRPC 各一种，由样式表映射到主题 token。
+ * 协议标签色名：HTTP / gRPC / SSE 各一种，由样式表映射到主题 token。
  */
 export function protocolTone(protocol) {
   return protocol === "grpc" ? "grpc" : "http";
+}
+
+/** 协议徽标文案：列表里空间有限，统一用大写短标签。 */
+export function protocolLabel(protocol) {
+  return protocol === "grpc" ? "GRPC" : "HTTP";
 }
 
 /**

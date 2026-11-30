@@ -61,6 +61,7 @@
     methodTokenIssue,
     normalizeMethod,
     normalizeFolder,
+    protocolLabel,
     protocolTone,
     resolveGrpcTemplates,
     resolveHttpTemplates,
@@ -888,7 +889,7 @@
               aria-selected={$appState.protocol === protocol}
               onclick={() => setProtocol(protocol)}
             >
-              {protocol === "http" ? "HTTP" : "gRPC"}
+              {protocolLabel(protocol)}
             </button>
           {/each}
         </div>
@@ -930,11 +931,12 @@
 
       <!-- 接口信息（方法 / URL / 目标 / 描述来源）占满整行，下面才是编辑器和响应栏的分栏。 -->
       <div class="request-head">
-        {#if $appState.protocol === "http"}
+        {#if $appState.protocol !== "grpc"}
           <HttpRequestBar
             {t}
             http={$appState.http}
             sending={$appState.sending}
+            streamActive={Boolean($appState.stream.id)}
             canceling={$appState.canceling}
             download={$appState.download}
             oncustommethod={askCustomMethod}
@@ -954,7 +956,7 @@
 
       <div class="workspace" class:is-resizing={resizingSplit} bind:this={workspace} style:--split={$layoutStore.split}>
         <section class="editor">
-          {#if $appState.protocol === "http"}
+          {#if $appState.protocol !== "grpc"}
             <HttpPanel
               {t}
               http={$appState.http}
@@ -1136,7 +1138,7 @@
       <span class="drag-ghost-name">{dragState.name}</span>
     {:else}
       <span class="proto-badge is-{protocolTone(dragState.item.protocol)}"
-        >{dragState.item.protocol === "grpc" ? "GRPC" : "HTTP"}</span
+        >{protocolLabel(dragState.item.protocol)}</span
       >
       {#if shouldShowMethod(dragState.item)}
         <span class="method-tag is-{methodTone(entryMethod(dragState.item))}">{entryMethod(dragState.item)}</span>

@@ -1,0 +1,489 @@
+<script>
+  /**
+   * 流式会话时间线：gRPC 交互式流与 HTTP 事件流共用。
+   *
+   * 只负责渲染；结束原因（reason）由后端给码、这里选文案。SSE 的 status 行
+   * 必须说清"为什么停了"，这是调试工具和裸终端最大的差别。
+   */
+  import { highlightJSON, prettyJSON } from "../lib/format.js";
+  import { formatBytes } from "../lib/model.js";
+  import { sseEndText } from "../lib/stream.js";
+
+  let { t, stream = null } = $props();
+
+  const isSse = $derived(stream?.kind === "sse");
+  const timeline = $derived(Array.isArray(stream?.timeline) ? stream.timeline : []);
+  const tone = $derived(stream?.state === "error" ? "err" : stream?.state === "ended" ? "done" : "live");
+
+  const stateLabel = $derived.by(() => {
+    switch (stream?.state) {
+      case "connecting":
+        return t("connecting");
+      case "open":
+        if (isSse) return t("sseReceiving");
+        return stream?.kind === "server" ? t("streamReceiving") : t("streamOpen");
+      case "halfClosed":
+        return stream?.kind === "client" ? t("streamWaitingReply") : t("streamHalfClosed");
+      case "ended":
+        // SSE 的终态原因就写在状态行里：用户不必去别处找"为什么停了"。
+        return isSse && stream?.reason ? sseEndText(t, stream.reason, stream.limitMs) : t("streamEnded");
+      case "error":
+        return t("streamError");
+      default:
+        return "";
+    }
+  });
+
+  const kindLabel = $derived.by(() => {
+    if (isSse) return t("sseStream");
+    if (stream?.kind === "server") return t("serverStreaming");
+    if (stream?.kind === "bidi") return t("bidiStreaming");
+    return t("clientStreaming");
+  });
+
+  const counts = $derived.by(() => {
+    if (isSse) return stream?.inSeq ? t("sseEventCount", { count: stream.inSeq }) : "";
+    const sent = Number(stream?.outSeq) || 0;
+    const received = Number(stream?.inSeq) || 0;
+    if (stream?.kind === "server") return received ? t("streamReceivedCount", { count: received }) : "";
+    if (sent && received) return t("streamCounts", { sent, received });
+    if (sent) return t("streamSentCount", { count: sent });
+    if (received) return t("streamReceivedCount", { count: received });
+    return "";
+  });
+
+  // 相对会话开始的时间：1 秒以内用毫秒，之后用秒并保留一位小数。
+  function formatAt(ms) {
+    const value = Number(ms) || 0;
+    if (value <= 0) return "";
+    if (value < 1000) return `${value} ms`;
+    return `${(value / 1000).toFixed(value < 10000 ? 1 : 0)} s`;
+  }
+
+  /** 正文高亮缓存：条目对象引用稳定，按对象缓存即可。 */
+  const bodyCache = new Map();
+  const HIGHLIGHT_LIMIT = 200000;
+
+  function bodyHTML(entry) {
+    if (bodyCache.has(entry)) return bodyCache.get(entry);
+    const text = String(entry.text ?? "");
+    let html = null;
+    if (text && text.length <= HIGHLIGHT_LIMIT) {
+      try {
+        html = highlightJSON(prettyJSON(text));
+      } catch {
+        html = null;
+      }
+    }
+    if (bodyCache.size > 800) bodyCache.clear();
+    bodyCache.set(entry, html);
+    return html;
+  }
+
+  function entryTag(entry) {
+    if (entry.type === "event") return String(entry.event || "message");
+    return entry.type === "out" ? t("sendMessage") : t("streamReceived");
+  }
+</script>
+
+<div class="timeline" role="log" aria-live="polite" aria-label={t("response")}>
+  <div class="timeline-head">
+    <span class="timeline-dot" data-tone={tone} aria-hidden="true"></span>
+    <span class="timeline-state" data-tone={tone}>{stateLabel}</span>
+    {#if stream?.kind}
+      <span class="timeline-kind">{kindLabel}</span>
+    {/if}
+    {#if counts}
+      <span class="timeline-counts">{counts}</span>
+    {/if}
+    <span class="grow"></span>
+    {#if stream?.state === "halfClosed" && stream?.waitingSince}
+      <span class="timeline-wait">{t("streamWaitedSeconds", { seconds: Math.max(0, Math.round((Date.now() - stream.waitingSince) / 1000)) })}</span>
+    {/if}
+    {#if stream?.dropped > 0}
+      <span class="pill pill--warn">
+        {isSse ? t("sseDroppedNote", { count: stream.dropped }) : t("streamDropped", { count: stream.dropped })}
+      </span>
+    {/if}
+  </div>
+
+  {#if stream?.omitted > 0}
+    <!-- 界面时间线有上限：裁掉的部分必须说出来，否则用户会以为服务端只发了这些。 -->
+    <p class="timeline-omitted">{t("streamOmitted", { count: stream.omitted })}</p>
+  {/if}
+
+  {#if timeline.length === 0}
+    <p class="timeline-empty">
+      {isSse ? t("sseWaitingEvents") : stream?.kind === "server" ? t("streamWaitingPush") : t("streamNoMessages")}
+    </p>
+  {:else}
+    <ol class="timeline-list">
+      {#each timeline as entry, index (index)}
+        <li class="tl-item" data-type={entry.type}>
+          {#if entry.type === "note"}
+            <div class="tl-note">{entry.text}</div>
+          {:else if entry.type === "status"}
+            <div class="tl-final" data-ok={String(entry.ok !== false)}>
+              <div class="tl-final-head">
+                <span class="tl-tag" data-type={entry.ok !== false ? "status" : "error"}>
+                  {isSse ? t("sseStreamEnded") : entry.ok ? t("streamStatusOk") : t("streamStatusFailed")}
+                </span>
+                <span class="tl-final-code">
+                  {isSse ? sseEndText(t, entry.reason, entry.limitMs) : entry.status?.name || "status"}
+                </span>
+                <span class="grow"></span>
+                {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
+              </div>
+              {#if entry.message}<p class="tl-final-msg">{entry.message}</p>{/if}
+              {#if isSse && stream?.dropped > 0}
+                <p class="tl-final-msg">{t("sseDroppedNote", { count: stream.dropped })}</p>
+              {/if}
+            </div>
+          {:else if entry.type === "event"}
+            <div class="tl-card" data-type="event">
+              <div class="tl-head">
+                <span class="tl-tag" data-type="event">{entryTag(entry)}</span>
+                <span class="tl-seq">#{entry.seq}</span>
+                {#if entry.id}<span class="tl-meta">id={entry.id}</span>{/if}
+                {#if entry.retry >= 0}<span class="tl-meta">retry={entry.retry} ms</span>{/if}
+                <span class="grow"></span>
+                {#if entry.bytes > 0}<span class="tl-meta">{formatBytes(entry.bytes)}</span>{/if}
+                {#if entry.truncated}<span class="tl-warn">{t("sseEventTruncated")}</span>{/if}
+                {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
+              </div>
+              {#if entry.text}
+                {@const html = bodyHTML(entry)}
+                {#if html}
+                  <pre class="tl-code">{@html html}</pre>
+                {:else}
+                  <pre class="tl-code is-plain">{entry.text}</pre>
+                {/if}
+              {:else}
+                <p class="tl-empty-data">{t("sseEmptyData")}</p>
+              {/if}
+            </div>
+          {:else}
+            <div class="tl-card" data-type={entry.type}>
+              <div class="tl-head">
+                <span class="tl-tag" data-type={entry.type}>{entryTag(entry)}</span>
+                <span class="tl-seq">#{entry.seq}</span>
+                <span class="grow"></span>
+                {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
+              </div>
+              {#if entry.text}
+                {@const html = bodyHTML(entry)}
+                {#if html}
+                  <pre class="tl-code">{@html html}</pre>
+                {:else}
+                  <pre class="tl-code is-plain">{entry.text}</pre>
+                {/if}
+              {/if}
+            </div>
+          {/if}
+        </li>
+      {/each}
+    </ol>
+  {/if}
+</div>
+
+<style>
+  /* 会话时间线：一条消息一张卡片，和一元响应的代码块保持同一套观感。 */
+  .timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: 100%;
+    padding: 12px 14px 16px;
+    overflow: auto;
+  }
+
+  .timeline-head {
+    position: sticky;
+    top: -12px;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: -12px -14px 0;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .timeline-dot {
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+
+  .timeline-dot[data-tone="live"] {
+    background: var(--success);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
+  }
+
+  .timeline-dot[data-tone="err"] {
+    background: var(--danger);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .timeline-dot[data-tone="live"] {
+      animation: tl-pulse 2.4s ease-in-out infinite;
+    }
+
+    @keyframes tl-pulse {
+      0%,
+      100% {
+        opacity: 1;
+      }
+      50% {
+        opacity: 0.4;
+      }
+    }
+  }
+
+  .timeline-state {
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .timeline-state[data-tone="err"] {
+    color: var(--danger);
+  }
+
+  .timeline-kind {
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+
+  .timeline-counts {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .timeline-wait {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .timeline-omitted {
+    margin: 0;
+    padding: 6px 0 0;
+    color: var(--muted);
+    font-size: 10.5px;
+    text-align: center;
+  }
+
+  .timeline-empty {
+    margin: 0;
+    padding: 14px 4px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .timeline-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .tl-item {
+    margin: 0;
+  }
+
+  /* 方向靠左侧细条 + 标签色区分，扫视时不用读文字。 */
+  .tl-card {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--border);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--fg) 3%, var(--panel));
+    overflow: hidden;
+  }
+
+  .tl-card[data-type="out"] {
+    border-left-color: var(--primary);
+  }
+
+  .tl-card[data-type="in"] {
+    border-left-color: var(--success);
+  }
+
+  .tl-card[data-type="error"] {
+    border-left-color: var(--danger);
+  }
+
+  .tl-card[data-type="event"] {
+    border-left-color: var(--primary);
+  }
+
+  .tl-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* 标签/序号/耗时都是单行短内容：禁止被长正文挤窄，否则中文标签会竖排成「状/态」。 */
+  .tl-tag {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 12%, transparent);
+  }
+
+  .tl-tag[data-type="in"] {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+  }
+
+  .tl-tag[data-type="status"] {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+  }
+
+  .tl-tag[data-type="error"] {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+  }
+
+  .tl-seq {
+    flex: none;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+  }
+
+  .tl-meta {
+    flex: none;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tl-warn {
+    flex: none;
+    white-space: nowrap;
+    color: var(--warning);
+  }
+
+  .tl-time {
+    flex: none;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 终态收尾行：成功只是一行灰字，失败才给整块底色，视觉上和"消息"区分开。 */
+  .tl-final {
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--fg) 2%, var(--panel));
+  }
+
+  .tl-final[data-ok="false"] {
+    border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+    border-left: 3px solid var(--danger);
+    padding-left: 8px;
+    background: color-mix(in srgb, var(--danger) 6%, var(--panel));
+  }
+
+  .tl-final-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .tl-final-code {
+    flex: none;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--success);
+  }
+
+  .tl-final[data-ok="false"] .tl-final-code {
+    color: var(--danger);
+  }
+
+  /* 错误原因经常是一整句：独占一行、可换行、超高时内部滚动。 */
+  .tl-final-msg {
+    margin: 6px 0 0;
+    max-height: 180px;
+    overflow: auto;
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: 11.2px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .tl-code {
+    margin: 0;
+    padding: 10px 12px;
+    overflow: auto;
+    max-height: 320px;
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .tl-code.is-plain {
+    color: var(--fg);
+  }
+
+  .tl-empty-data {
+    margin: 0;
+    padding: 10px 12px;
+    color: var(--muted);
+    font-size: 11.2px;
+  }
+
+  .tl-note {
+    padding: 2px 0;
+    color: var(--muted);
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+    text-align: center;
+    text-transform: uppercase;
+  }
+
+  .grow {
+    flex: 1;
+  }
+
+  @media (max-width: 620px) {
+    .timeline {
+      padding: 10px 10px 14px;
+    }
+
+    .timeline-head {
+      margin: -10px -10px 0;
+      padding: 8px 10px;
+    }
+
+    .timeline-kind {
+      display: none;
+    }
+  }
+</style>

@@ -1,6 +1,7 @@
 import { writable, get } from "svelte/store";
 import * as host from "./host.js";
 import { translator } from "./i18n.js";
+import { appendTimeline, createStreamState, relativeAt, sseEndText } from "./stream.js";
 import {
   activeEnvironment,
   activeVariables,
@@ -148,36 +149,8 @@ function createInitialState() {
   };
 }
 
-/**
- * 交互式会话的运行期状态。
- *
- * 它和 grpc 配置分开：配置会存进草稿与历史，会话（消息时间线、已发送序号）
- * 无法重放，也不该跟着请求一起保存。
- */
-function createStreamState() {
-  return {
-    id: "",
-    kind: "", // client | bidi
-    state: "idle", // idle | connecting | open | halfClosed | ended | error
-    outSeq: 0,
-    inSeq: 0,
-    /** 消息下标 → 该消息实际发出的 outSeq。 */
-    sent: {},
-    timeline: [],
-    dropped: 0,
-    busy: null, // send | finish | close
-    receiving: false,
-    startedAt: 0,
-    /** 半关闭后开始等待回复的时刻；用来在界面上显示已经等了多久。 */
-    waitingSince: 0,
-    error: null,
-    status: null,
-  };
-}
-
-/** 时间线最多保留的条目数；交互式会话可以很长，界面只保留最近一段。 */
-const STREAM_TIMELINE_LIMIT = 400;
-
+// 交互式会话的运行期状态在 lib/stream.js 里（gRPC 与 SSE 共用）：
+// 它和协议配置分开，时间线无法重放，不该跟着请求一起保存。
 export const state = writable(createInitialState());
 
 /** 折叠的目录路径集合。仅影响展示，不持久化。 */
@@ -2230,6 +2203,8 @@ function finishRun(run, response) {
 export async function cancelCurrentRequest() {
   const run = activeRun;
   const s = current();
+  // 事件流已经建好：终止是关会话，不是取消一次早就结束的请求。
+  if (s.stream.kind === "sse" && s.stream.id && !s.sending) return stopHttpStream();
   if (!run || s.canceling || (!s.sending && !s.discovering) || !host.available) return false;
 
   update((st) => ({ ...st, canceling: true }));
@@ -2376,6 +2351,12 @@ export async function sendHttp({ force = false } = {}) {
   const { params, payload } = built;
   clearBodyIssue();
 
+  // 重发前先关掉上一条事件流，避免 sidecar 里留着没人认领的会话。
+  const previous = current().stream;
+  if (previous.id) void closeStreamOnBackend(previous.kind === "sse" ? "sse" : "grpc", previous.id);
+  streamGen += 1;
+  update((st) => ({ ...st, stream: createStreamState() }));
+
   const run = beginRun("http", "send");
   const started = performance.now();
   try {
@@ -2384,7 +2365,12 @@ export async function sendHttp({ force = false } = {}) {
       { ...params, requestId: run.id },
       { timeoutMs: Math.min(118000, params.timeoutMs + 5000) },
     );
-    finishRun(run, { protocol: "http", kind: "done", data, elapsedMs: Math.round(performance.now() - started) });
+    // 服务端返回事件流：响应本身已经完成，正文改由 wait 循环增量接收。
+    if (data?.stream?.streamId) {
+      beginHttpStream(data);
+    } else {
+      finishRun(run, { protocol: "http", kind: "done", data, elapsedMs: Math.round(performance.now() - started) });
+    }
   } catch (error) {
     const message = errorMessage(error, t("requestFailed"));
     if (message.includes("Upload has expired")) {
@@ -2891,9 +2877,11 @@ function patchStream(patch) {
 function pushTimeline(entries) {
   if (!entries.length) return;
   update((s) => {
-    const next = [...s.stream.timeline, ...entries];
-    const trimmed = next.length > STREAM_TIMELINE_LIMIT ? next.slice(next.length - STREAM_TIMELINE_LIMIT) : next;
-    return { ...s, stream: { ...s.stream, timeline: trimmed } };
+    const next = appendTimeline(s.stream.timeline, entries);
+    return {
+      ...s,
+      stream: { ...s.stream, timeline: next.timeline, omitted: s.stream.omitted + next.omitted },
+    };
   });
 }
 
@@ -2915,10 +2903,13 @@ function streamStatusText(status) {
  * 失败一律忽略：切换请求、关闭面板时不该因为收尾失败弹错误；真正的泄漏由
  * sidecar 的空闲回收兜底。
  */
-async function closeStreamOnBackend(id) {
-  if (!id || !host.available) return;
+const STREAM_CLOSE_METHODS = { grpc: "grpc/stream/close", sse: "sse/stream/close" };
+
+async function closeStreamOnBackend(protocol, id) {
+  const method = STREAM_CLOSE_METHODS[protocol];
+  if (!id || !method || !host.available) return;
   try {
-    await host.invoke("grpc/stream/close", { streamId: id }, { timeoutMs: 5000 });
+    await host.invoke(method, { streamId: id }, { timeoutMs: 5000 });
   } catch {
     // 会话可能已经结束；这里没有需要恢复的用户可见状态。
   }
@@ -2933,7 +2924,8 @@ async function closeStreamOnBackend(id) {
 export function resetStreamSession(note = "", keepTimeline = true) {
   streamGen += 1;
   const previous = streamOf();
-  if (previous.id) void closeStreamOnBackend(previous.id);
+  // 用会话自己的类型选关闭方法：setProtocol 可能已经改过 state.protocol。
+  if (previous.id) void closeStreamOnBackend(previous.kind === "sse" ? "sse" : "grpc", previous.id);
   update((s) => {
     const timeline = !keepTimeline
       ? []
@@ -3015,7 +3007,7 @@ export async function connectGrpc() {
   }
 
   // 旧会话必须显式关闭，否则 sidecar 里会留着一条没人用的流。
-  if (s.stream.id) await closeStreamOnBackend(s.stream.id);
+  if (s.stream.id) await closeStreamOnBackend("grpc", s.stream.id);
   streamGen += 1;
   const gen = streamGen;
 
@@ -3288,12 +3280,182 @@ export async function closeGrpcStream() {
   streamGen += 1;
   const id = stream.id;
   patchStream({ busy: "close" });
-  await closeStreamOnBackend(id);
+  await closeStreamOnBackend("grpc", id);
   update((st) => ({
     ...st,
     stream: {
       ...createStreamState(),
       timeline: [...st.stream.timeline, { type: "note", at: st.stream.startedAt ? Date.now() - st.stream.startedAt : 0, text: t("streamClosed") }],
+    },
+  }));
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// HTTP 事件流：响应头自动识别，复用 sse/stream/wait | close
+// ---------------------------------------------------------------------------
+//
+// 发送时不区分协议：http/send 先拿到响应头，如果是 text/event-stream 就把会话
+// 交给这里，后续维持一个在飞的 wait。终止走 sse/stream/close，不复用
+// request/cancel——请求已经结束，只有一个终止入口反而更清楚。
+
+const STREAM_WAIT_MS = 20000;
+/** 只有意外停止才弹 toast：正常 EOF 和用户主动终止不该再打断一次。 */
+const STREAM_END_TOAST_LEVELS = { idle: "warn", expired: "warn", read_error: "error" };
+
+function streamEventEntry(event) {
+  return {
+    type: "event",
+    seq: Number(event?.seq) || 0,
+    at: Number(event?.at) || 0,
+    event: String(event?.event || "message"),
+    id: String(event?.id || ""),
+    retry: Number.isFinite(Number(event?.retry)) ? Number(event.retry) : -1,
+    bytes: Number(event?.bytes) || 0,
+    truncated: Boolean(event?.truncated),
+    text: String(event?.data || ""),
+  };
+}
+
+/** 把一批事件合并进时间线；结束原因单独记一条状态行，界面据此解释"为什么停了"。 */
+function applyStreamBatch(batch) {
+  if (!batch) return;
+
+  const entries = Array.isArray(batch.events) ? batch.events.map(streamEventEntry) : [];
+  const ended = Boolean(batch.ended);
+  const reason = String(batch.reason || "");
+  const limitMs = Number(batch.limitMs) || 0;
+  const message = String(batch.message || "");
+
+  update((s) => {
+    const next = appendTimeline(s.stream.timeline, entries);
+    const timeline = ended
+      ? [
+          ...next.timeline,
+          {
+            type: "status",
+            at: relativeAt(s.stream.startedAt),
+            ok: reason === "eof" || reason === "closed",
+            reason,
+            limitMs,
+            message,
+          },
+        ]
+      : next.timeline;
+    return {
+      ...s,
+      stream: {
+        ...s.stream,
+        timeline,
+        inSeq: Number(batch.inSeq) || s.stream.inSeq,
+        dropped: Number(batch.dropped) || 0,
+        omitted: s.stream.omitted + next.omitted,
+        ...(ended
+          ? { id: "", state: "ended", reason, limitMs, error: reason === "read_error" ? message : null }
+          : {}),
+      },
+    };
+  });
+
+  if (ended) {
+    const level = STREAM_END_TOAST_LEVELS[reason];
+    if (level) showToast(sseEndText(t, reason, limitMs), level);
+  }
+}
+
+/**
+ * 接收循环：单飞的 wait，超时就再挂起一次。
+ *
+ * 与 gRPC 的循环结构一致，但结果字段不同，所以不强行合并成同一段代码。
+ */
+async function receiveHttpStreamLoop(gen, id) {
+  if (current().stream.receiving) return;
+  patchStream({ receiving: true });
+  try {
+    while (gen === streamGen) {
+      const stream = current().stream;
+      if (stream.id !== id || stream.state !== "open") return;
+
+      let batch;
+      try {
+        batch = await host.invoke(
+          "sse/stream/wait",
+          { streamId: id, waitMs: STREAM_WAIT_MS },
+          { timeoutMs: Math.min(118000, STREAM_WAIT_MS + 10000) },
+        );
+      } catch (error) {
+        if (gen !== streamGen) return;
+        if (describeErrorKind(error) === "canceled") return;
+        const message = errorMessage(error, t("streamReadFailed"));
+        patchStream({ state: "error", error: message });
+        pushTimeline([timelineEntry("error", { text: message })]);
+        showToast(message, "error");
+        return;
+      }
+
+      if (gen !== streamGen) return;
+      applyStreamBatch(batch);
+      if (batch?.ended) return;
+    }
+  } finally {
+    if (gen === streamGen) patchStream({ receiving: false });
+  }
+}
+
+/**
+ * 接手一条已经识别为事件流的响应。
+ *
+ * response.data 里已经带着状态码、响应头和请求回显；这里只负责把运行期状态
+ * 切到时间线，并启动 wait 循环。
+ */
+function beginHttpStream(data) {
+  const id = String(data?.stream?.streamId || "");
+  if (!id) return false;
+
+  streamGen += 1;
+  const gen = streamGen;
+  activeRun = null;
+  cancelTimer && clearTimeout(cancelTimer);
+  cancelTimer = null;
+
+  update((s) => ({
+    ...s,
+    sending: false,
+    discovering: false,
+    canceling: false,
+    response: { protocol: "http", kind: "done", data },
+    responseTab: "headers",
+    stream: { ...createStreamState(), kind: "sse", state: "open", id, startedAt: Date.now() },
+  }));
+
+  void receiveHttpStreamLoop(gen, id);
+  return true;
+}
+
+/** 终止事件流：先让 sidecar 断开，再把本地状态收尾；响应元数据保留。 */
+export async function stopHttpStream() {
+  const stream = current().stream;
+  if (!stream.id) return false;
+
+  streamGen += 1;
+  const id = stream.id;
+  patchStream({ busy: "close", receiving: false });
+  await closeStreamOnBackend("sse", id);
+
+  update((st) => ({
+    ...st,
+    stream: {
+      ...st.stream,
+      id: "",
+      busy: null,
+      receiving: false,
+      state: "ended",
+      reason: "closed",
+      timeline: [
+        ...st.stream.timeline,
+        { type: "status", at: relativeAt(st.stream.startedAt), ok: true, reason: "closed", limitMs: 0, message: "" },
+      ],
     },
   }));
   return true;
@@ -3312,11 +3474,13 @@ export async function closeGrpcStream() {
  * 失败一律忽略，正确性仍由 sidecar 的 TTL 兜底。
  */
 function flushStreamOnUnload() {
-  const id = current().stream.id;
+  const stream = current().stream;
+  const id = stream.id;
   if (!id || !host.available) return;
+  const method = STREAM_CLOSE_METHODS[stream.kind === "sse" ? "sse" : "grpc"];
   try {
     // 不 await：页面正在销毁，拿不到结果，也没有需要恢复的状态。
-    void host.invoke("grpc/stream/close", { streamId: id }, { timeoutMs: 2000 });
+    void host.invoke(method, { streamId: id }, { timeoutMs: 2000 });
   } catch {
     // 宿主已不可用，交给 TTL。
   }

@@ -3,7 +3,7 @@
    * 历史记录列表。
    * 与已保存列表结构相近但更简单：没有目录、没有移动/删除单条。
    */
-  import { entryMethod, historyTitle, methodTone, protocolTone, shouldShowMethod } from "../lib/model.js";
+  import { entryMethod, historyTitle, methodTone, protocolLabel, protocolTone, shouldShowMethod } from "../lib/model.js";
 
   let { t, historyIndex = [], onopen } = $props();
 </script>
@@ -24,7 +24,7 @@
       }}
     >
       <div class="side-item-top">
-        <span class="proto-badge is-{protocolTone(item.protocol)}">{item.protocol === "grpc" ? "GRPC" : "HTTP"}</span>
+        <span class="proto-badge is-{protocolTone(item.protocol)}">{protocolLabel(item.protocol)}</span>
         {#if shouldShowMethod(item)}
           <span class="method-tag is-{methodTone(entryMethod(item))}">{entryMethod(item)}</span>
         {/if}

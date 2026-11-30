@@ -12,6 +12,7 @@
     entryMethod,
     filterSavedIndex,
     methodTone,
+    protocolLabel,
     protocolTone,
     savedDisplayName,
     shouldShowMethod,
@@ -265,7 +266,7 @@
     }}
   >
     <div class="side-item-top">
-      <span class="proto-badge is-{protocolTone(item.protocol)}">{item.protocol === "grpc" ? "GRPC" : "HTTP"}</span>
+      <span class="proto-badge is-{protocolTone(item.protocol)}">{protocolLabel(item.protocol)}</span>
       {#if shouldShowMethod(item)}
         <span class="method-tag is-{methodTone(entryMethod(item))}">{entryMethod(item)}</span>
       {/if}

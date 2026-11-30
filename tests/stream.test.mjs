@@ -1,0 +1,120 @@
+/**
+ * 流式会话共享状态与 SSE 文案的单元测试。
+ *
+ * 只依赖 src/lib/stream.js 与 model.js 的纯函数：时间线截断规则、
+ * 结束原因文案、SSE 快照往返都可以在 node --test 里直接验证。
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { applySnapshot, protocolLabel, protocolTone, toSnapshot } from "../src/lib/model.js";
+import {
+  STREAM_TIMELINE_LIMIT,
+  appendTimeline,
+  createStreamState,
+  relativeAt,
+  sseEndKey,
+  sseEndText,
+} from "../src/lib/stream.js";
+
+test("createStreamState 提供两条协议共用的字段", () => {
+  const state = createStreamState();
+  assert.equal(state.state, "idle");
+  assert.deepEqual(state.timeline, []);
+  assert.equal(state.dropped, 0);
+  assert.equal(state.omitted, 0);
+  assert.equal(state.reason, "");
+  assert.equal(state.limitMs, 0);
+});
+
+test("appendTimeline 保留最近 400 条并统计被省略的数量", () => {
+  const entries = Array.from({ length: STREAM_TIMELINE_LIMIT + 5 }, (_, index) => ({ type: "event", seq: index }));
+  const result = appendTimeline([], entries);
+  assert.equal(result.timeline.length, STREAM_TIMELINE_LIMIT);
+  assert.equal(result.omitted, 5);
+  assert.equal(result.timeline[0].seq, 5);
+  assert.equal(result.timeline.at(-1).seq, STREAM_TIMELINE_LIMIT + 4);
+});
+
+test("appendTimeline 未超限时不改动原数组并返回 0", () => {
+  const original = [{ type: "event", seq: 1 }];
+  const result = appendTimeline(original, [{ type: "event", seq: 2 }]);
+  assert.equal(result.omitted, 0);
+  assert.equal(result.timeline.length, 2);
+  assert.equal(original.length, 1);
+});
+
+test("appendTimeline 空批次不产生新数组", () => {
+  const original = [{ type: "event", seq: 1 }];
+  const result = appendTimeline(original, []);
+  assert.equal(result.timeline, original);
+});
+
+test("relativeAt 把时间差收敛到非负数", () => {
+  assert.equal(relativeAt(0), 0);
+  assert.equal(relativeAt(1000, 1500), 500);
+  assert.equal(relativeAt(1000, 900), 0);
+});
+
+test("结束原因映射到稳定文案 key", () => {
+  assert.equal(sseEndKey("eof"), "sseEndEof");
+  assert.equal(sseEndKey("closed"), "sseEndClosed");
+  assert.equal(sseEndKey("idle"), "sseEndIdle");
+  assert.equal(sseEndKey("expired"), "sseEndExpired");
+  assert.equal(sseEndKey("read_error"), "sseEndReadError");
+  assert.equal(sseEndKey("something-new"), "sseEndUnknown");
+});
+
+test("idle / expired 文案带上实际时长", () => {
+  const calls = [];
+  const t = (key, params) => {
+    calls.push([key, params]);
+    return key;
+  };
+  assert.equal(sseEndText(t, "idle", 180000), "sseEndIdle");
+  assert.deepEqual(calls.at(-1), ["sseEndIdle", { minutes: 3 }]);
+  assert.equal(sseEndText(t, "expired", 1800000), "sseEndExpired");
+  assert.deepEqual(calls.at(-1), ["sseEndExpired", { minutes: 30 }]);
+  // 时限缺失时至少说"1 分钟"，不出现 "0 分钟没有事件"这种怪句。
+  sseEndText(t, "idle", 0);
+  assert.deepEqual(calls.at(-1), ["sseEndIdle", { minutes: 1 }]);
+});
+
+test("旧 SSE 快照迁移成 HTTP：配置不丢字段", () => {
+  const snapshot = {
+    protocol: "sse",
+    http: {
+      method: "post",
+      url: "https://example.com/events",
+      headers: [{ name: "Accept", value: "text/event-stream", enabled: true }],
+      timeoutMs: 45000,
+      skipTlsVerify: true,
+    },
+    responseTab: "headers",
+  };
+
+  const state = applySnapshot(snapshot);
+  // SSE 现在是"响应被识别为事件流"，不再是独立协议；旧快照按 HTTP 加载。
+  assert.equal(state.protocol, "http");
+  assert.equal(state.http.method, "POST");
+  assert.equal(state.http.timeoutMs, 45000);
+  assert.equal(state.http.skipTlsVerify, true);
+
+  const again = applySnapshot(toSnapshot(state));
+  assert.equal(again.protocol, "http");
+  assert.equal(again.http.url, "https://example.com/events");
+  assert.equal(again.http.headers[0].value, "text/event-stream");
+});
+
+test("未知协议回退 http，旧快照仍可加载", () => {
+  const state = applySnapshot({ protocol: "websocket", http: { url: "https://example.com" } });
+  assert.equal(state.protocol, "http");
+});
+
+test("协议徽标只有 HTTP 与 gRPC，旧 sse 值按 HTTP 显示", () => {
+  assert.equal(protocolLabel("http"), "HTTP");
+  assert.equal(protocolLabel("grpc"), "GRPC");
+  assert.equal(protocolLabel("sse"), "HTTP");
+  assert.equal(protocolTone("grpc"), "grpc");
+  assert.equal(protocolTone("sse"), "http");
+});

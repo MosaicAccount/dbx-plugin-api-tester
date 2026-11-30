@@ -195,6 +195,8 @@
           <button class="link-btn field-action" type="button" onclick={() => patchHttp({ timeoutMs: defaultTimeout })}>
             {t("useDefaultTimeout", { value: defaultTimeout })}
           </button>
+          <!-- 普通响应按整请求计时；事件流只按握手计时，差别必须在输入处说清楚。 -->
+          <p class="hint">{t("timeoutHintEventStream")}</p>
         </div>
         <label class="check">
           <input
