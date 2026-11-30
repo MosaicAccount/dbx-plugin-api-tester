@@ -1688,6 +1688,141 @@ export function shouldShowMethod(item) {
 }
 
 /**
+ * 接口搜索按"用户看到的名称"匹配。
+ *
+ * 侧栏里的动词由独立标签承担，名称列显示的是去掉前缀后的文本；若拿原始名称匹配，
+ * 搜 "get" 会命中所有 GET 请求，所以搜索口径必须和展示保持一致。
+ */
+export function savedDisplayName(item) {
+  return stripMethodPrefix(item?.name || "", entryMethod(item));
+}
+
+/** 把搜索词归一成可比较形式：去首尾空白、小写。 */
+function normalizeSearchQuery(query) {
+  return String(query ?? "").trim().toLowerCase();
+}
+
+/**
+ * 按名称过滤已保存请求。
+ *
+ * 空搜索词原样返回传入数组，调用方可以据此判断"没有过滤"而省掉额外分支。
+ */
+export function filterSavedIndex(savedIndex, query) {
+  const items = savedIndex || [];
+  const needle = normalizeSearchQuery(query);
+  if (!needle) return items;
+  return items.filter((item) => savedDisplayName(item).toLowerCase().includes(needle));
+}
+
+/**
+ * 把名称按命中位置切段，供侧栏高亮渲染：`[{ text, hit }]`。
+ *
+ * 匹配大小写不敏感，但切出来的是原文片段，显示时的写法不会被改写。
+ * 少数语言小写化会改变长度（如 "İ"），那时下标和原文对不上，直接放弃高亮。
+ */
+export function splitHighlight(text, query) {
+  const value = String(text ?? "");
+  const needle = normalizeSearchQuery(query);
+  if (!value || !needle) return [{ text: value, hit: false }];
+
+  const lowerValue = value.toLowerCase();
+  if (lowerValue.length !== value.length) return [{ text: value, hit: false }];
+
+  const parts = [];
+  let cursor = 0;
+  let at = lowerValue.indexOf(needle);
+  while (at >= 0) {
+    if (at > cursor) parts.push({ text: value.slice(cursor, at), hit: false });
+    parts.push({ text: value.slice(at, at + needle.length), hit: true });
+    cursor = at + needle.length;
+    at = lowerValue.indexOf(needle, cursor);
+  }
+  if (cursor === 0) return [{ text: value, hit: false }];
+  if (cursor < value.length) parts.push({ text: value.slice(cursor), hit: false });
+  return parts;
+}
+
+/**
+ * 计算单行名称的"命中窗口"。
+ *
+ * 单行、固定行高时，名称超长用尾部省略会把命中词吃掉（命中词常在名称尾部）。
+ * 这里改为：优先保住命中片段，再把剩余宽度分给前后上下文，被截掉的一侧才画 `…`。
+ *
+ * 返回 null 表示不需要裁切，交给 CSS 的普通省略：
+ * - 没有搜索词、名称放得下、名称里找不到搜索词；
+ * - 命中片段本身长到放不下——硬切只会让两边都不完整。
+ *
+ * @param {string} text 展示名（不含动词前缀）
+ * @param {string} query 搜索词
+ * @param {number} available 可用宽度（px）
+ * @param {(text: string) => number} measure 文本宽度测量函数
+ * @returns {{ start: number, end: number, lead: boolean, trail: boolean } | null}
+ */
+export function buildNameWindow(text, query, available, measure) {
+  const value = String(text ?? "");
+  const needle = normalizeSearchQuery(query);
+  if (!value || !needle || !(available > 0) || typeof measure !== "function") return null;
+  if (measure(value) <= available) return null;
+
+  const at = value.toLowerCase().indexOf(needle);
+  if (at < 0) return null;
+  const matchEnd = at + needle.length;
+  const ellipsisWidth = measure("…");
+  const matchWidth = measure(value.slice(at, matchEnd));
+  if (matchWidth + ellipsisWidth > available) return null;
+
+  let start = at;
+  let stop = matchEnd;
+  let lead = start > 0;
+  let trail = stop < value.length;
+  // 先扣掉首尾省略号，剩下的宽度才是能展示的上下文。
+  let spare = available - matchWidth - (lead ? ellipsisWidth : 0) - (trail ? ellipsisWidth : 0);
+
+  /*
+   * 左右交替各扩一个字符：命中在中间时上下文自然均分；命中贴着一端时，
+   * 只有另一端能扩，额度不会被空着。两侧都扩不动时停下（idle 累计两次）。
+   */
+  let side = "left";
+  let idle = 0;
+  while (idle < 2) {
+    let grew = false;
+    if (side === "left" && start > 0) {
+      const width = measure(value[start - 1]);
+      if (width <= spare) {
+        spare -= width;
+        start -= 1;
+        grew = true;
+      }
+    } else if (side === "right" && stop < value.length) {
+      const width = measure(value[stop]);
+      if (width <= spare) {
+        spare -= width;
+        stop += 1;
+        grew = true;
+      }
+    }
+
+    if (grew) {
+      idle = 0;
+      // 扩到边界后那一侧不再需要省略号，把省下的宽度还给另一侧继续扩。
+      if (start === 0 && lead) {
+        lead = false;
+        spare += ellipsisWidth;
+      }
+      if (stop === value.length && trail) {
+        trail = false;
+        spare += ellipsisWidth;
+      }
+    } else {
+      idle += 1;
+    }
+    side = side === "left" ? "right" : "left";
+  }
+
+  return { start, end: stop, lead, trail };
+}
+
+/**
  * 历史记录行的标题。
  *
  * 历史条目没有自定义名称，摘要形如「GET /hello」或「service/Method」：

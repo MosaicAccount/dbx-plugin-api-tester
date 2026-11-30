@@ -36,10 +36,12 @@
     refreshTranslator,
     removeGrpcProtoFile,
     saveCurrent,
+    savedQuery,
     sendHttp,
     setActiveEnvironment,
     setHistoryRatio,
     setProtocol,
+    setSavedQuery,
     setSplit,
     showToast,
     state as appState,
@@ -666,6 +668,12 @@
     };
   });
 
+  // 搜索结果依赖已保存的接口；接口被删光后输入框随之隐藏，搜索词也要清掉，
+  // 否则之后新保存的接口会莫名其妙被旧条件过滤。
+  $effect(() => {
+    if ($appState.savedIndex.length === 0 && $savedQuery) setSavedQuery("");
+  });
+
   function onKeydown(event) {
     if (event.key === "Escape") {
       if (!sideMenu) return;
@@ -749,7 +757,49 @@
           </button>
         </span>
       </div>
-      <div class="side-list" bind:this={savedListEl}>
+      {#if $appState.savedIndex.length > 0}
+        <div class="side-search" role="search">
+          <span class="side-search-icon" aria-hidden="true">
+            <svg viewBox="0 0 14 14" width="12" height="12" fill="none"
+              ><circle cx="6.2" cy="6.2" r="4" stroke="currentColor" stroke-width="1.5" /><path
+                d="M9.2 9.2L12.2 12.2"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              /></svg
+            >
+          </span>
+          <input
+            class="side-search-input"
+            type="search"
+            value={$savedQuery}
+            placeholder={t("searchSavedPlaceholder")}
+            aria-label={t("searchSavedPlaceholder")}
+            oninput={(event) => setSavedQuery(event.currentTarget.value)}
+            onkeydown={(event) => {
+              // Esc 清空搜索；没有搜索词时留给全局快捷键处理。
+              if (event.key !== "Escape" || !$savedQuery) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setSavedQuery("");
+            }}
+          />
+          {#if $savedQuery}
+            <button
+              class="icon-btn side-search-clear"
+              type="button"
+              title={t("searchSavedClear")}
+              aria-label={t("searchSavedClear")}
+              onclick={() => setSavedQuery("")}
+            >
+              <svg viewBox="0 0 13 13" width="12" height="12" fill="none" aria-hidden="true"
+                ><path d="M3.2 3.2l6.6 6.6M9.8 3.2l-6.6 6.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg
+              >
+            </button>
+          {/if}
+        </div>
+      {/if}
+      <div class="side-list" class:is-searching={$savedQuery.trim().length > 0} bind:this={savedListEl}>
         <SavedTree
           {t}
           savedIndex={$appState.savedIndex}

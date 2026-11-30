@@ -267,6 +267,68 @@ textarea {
 }
 
 /*
+ * 接口搜索框：固定在"已保存"标题与滚动列表之间，滚动结果时保持可见。
+ * 放大镜是装饰，不接收指针事件；清除按钮只在有关键字时出现。
+ */
+.side-search {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin: 0 8px 6px;
+}
+
+.side-search-icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.side-search-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0 28px 0 26px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+}
+
+.side-search-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent);
+}
+
+.side-search-input::placeholder {
+  color: color-mix(in srgb, var(--muted) 80%, transparent);
+}
+
+/* 自己画了清除按钮，隐藏 WebKit 自带的那个，避免两个 × 叠在一起。 */
+.side-search-input::-webkit-search-cancel-button,
+.side-search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.side-search-clear {
+  position: absolute;
+  right: 4px;
+}
+
+/* 命中片段：主色淡底，深浅主题都沿用 token。 */
+.search-hit {
+  border-radius: 2px;
+  padding: 0;
+  background: color-mix(in srgb, var(--primary) 24%, transparent);
+  color: inherit;
+}
+
+/*
  * 侧栏高度分配：已保存目录树吃掉所有剩余高度，历史只按内容占高且最多占 35%。
  * 历史在高度上让位给目录，折叠开关则用来把这 35% 也收回去。
  */
@@ -395,6 +457,8 @@ textarea {
 }
 
 .side-item-top {
+  /* 搜索时名称右侧要给行内删除按钮留出的宽度；JS 量宽也读这个值，避免两处各写一份。 */
+  --side-name-gutter: 28px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -555,6 +619,14 @@ textarea {
 .side-item:focus-visible .side-name,
 .side-item:has(.icon-btn:focus-visible) .side-name {
   padding-right: 54px;
+}
+
+/*
+ * 搜索时给行内操作预留固定宽度（删除按钮 20px + 右侧定位与间距）。
+ * 命中窗口按这个宽度裁剪，悬停不再缩窄，名称内容才不会跟着悬停重算、跳动。
+ */
+.side-list.is-searching .side-name {
+  padding-right: var(--side-name-gutter);
 }
 
 .side-empty {

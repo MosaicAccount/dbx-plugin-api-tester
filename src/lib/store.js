@@ -183,6 +183,14 @@ export const state = writable(createInitialState());
 /** 折叠的目录路径集合。仅影响展示，不持久化。 */
 export const collapsedFolders = writable(new Set());
 
+/** 已保存接口列表的搜索词。仅影响侧栏展示，不持久化。 */
+export const savedQuery = writable("");
+
+/** 更新搜索词；清空时传空串。 */
+export function setSavedQuery(value) {
+  savedQuery.set(String(value ?? ""));
+}
+
 /** 轻提示。null 表示不显示。 */
 export const toast = writable(null);
 
