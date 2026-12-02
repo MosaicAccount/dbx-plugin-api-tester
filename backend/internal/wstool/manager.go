@@ -90,6 +90,33 @@ func (m *Manager) Close(params CloseParams) *apperr.Error {
 	return nil
 }
 
+// CloseByRequest 按发起这次握手的请求 ID 关闭会话，返回是否命中。
+//
+// 连接建立后请求 context 不再约束它，request/cancel 只能靠这个 ID 反查；
+// 命中时按正常关闭码收尾，与 ws/close 的语义一致。
+func (m *Manager) CloseByRequest(requestID string) bool {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return false
+	}
+
+	m.mu.Lock()
+	var current *session
+	for _, candidate := range m.sessions {
+		if candidate.requestID == id {
+			current = candidate
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	if current == nil {
+		return false
+	}
+	current.closeWith(websocket.CloseNormalClosure, "")
+	return true
+}
+
 // CloseAll 关闭所有会话并停止回收协程；进程退出不必调用，测试必须调用。
 func (m *Manager) CloseAll() {
 	m.stopOnce.Do(func() { close(m.stop) })

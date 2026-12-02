@@ -121,6 +121,7 @@ func (m *Manager) Open(ctx context.Context, params OpenParams, release func()) (
 		queue:        streamq.NewWithPolicy[Message](maxQueueEvents, maxQueueBytes, streamq.Pause),
 		now:          m.now,
 		started:      now,
+		requestID:    strings.TrimSpace(params.RequestID),
 		lastActive:   now,
 		idleTimeout:  idleTimeout,
 		maxDuration:  maxDuration,

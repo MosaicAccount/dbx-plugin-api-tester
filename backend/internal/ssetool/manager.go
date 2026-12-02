@@ -102,6 +102,7 @@ func (m *Manager) Adopt(stream *httptool.StreamResponse, cancel context.CancelFu
 		cancel:      cancel,
 		now:         m.now,
 		started:     now,
+		requestID:   strings.TrimSpace(params.RequestID),
 		lastActive:  now,
 		idleTimeout: idleTimeout,
 		maxDuration: maxDuration,
@@ -152,6 +153,35 @@ func (m *Manager) Close(params CloseParams) *apperr.Error {
 		current.shutdown(ReasonClosed, "", "", 0)
 	}
 	return nil
+}
+
+// CloseByRequest 按发起这条流的请求 ID 关闭会话，返回是否命中。
+//
+// request/cancel 走这里而不是只 cancel 请求 context：会话接管生命周期后，
+// 取消 context 只会让读循环以 read_error 收尾，用户看到的是"读取失败"而不是
+// "已取消"。命中时按 ReasonClosed 收尾，与 sse/stream/close 的语义一致。
+func (m *Manager) CloseByRequest(requestID string) bool {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return false
+	}
+
+	m.mu.Lock()
+	var current *session
+	for _, candidate := range m.sessions {
+		if candidate.requestID == id {
+			current = candidate
+			delete(m.sessions, candidate.id)
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	if current == nil {
+		return false
+	}
+	current.shutdown(ReasonClosed, "", "", 0)
+	return true
 }
 
 // CloseAll 关闭所有会话并停止回收协程；进程退出不必调用，测试必须调用。

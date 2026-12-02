@@ -28,6 +28,8 @@ type session struct {
 	cancel  context.CancelFunc
 	now     func() time.Time
 	started time.Time
+	// requestID 是发起这条流的 http/send 请求 ID，供 request/cancel 反查。
+	requestID string
 	// idleTimeout / maxDuration 在构造后只读，不需要加锁。
 	idleTimeout time.Duration
 	maxDuration time.Duration

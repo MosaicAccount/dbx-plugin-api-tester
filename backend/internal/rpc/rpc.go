@@ -244,6 +244,7 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 			}, ssetool.AdoptParams{
 				IdleTimeoutMs: request.IdleTimeoutMs,
 				MaxDurationMs: request.MaxDurationMs,
+				RequestID:     request.RequestID,
 			})
 			if failure != nil {
 				_ = stream.Close()
@@ -351,7 +352,15 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 		if id == "" {
 			return nil, apperr.Invalid("requestId is required")
 		}
-		return &CancelResult{Canceled: h.inflight.Cancel(id)}, nil
+		// 会话接管请求生命周期后，inflight 里已经没有这条请求了：只 cancel
+		// context 会让 SSE 读循环以 read_error 收尾、对已建立的 WS 完全无效。
+		// 先按 requestId 找到会话并按"用户主动终止"收尾，再兜底取消还在飞的请求。
+		closed := h.sse.CloseByRequest(id)
+		if h.ws.CloseByRequest(id) {
+			closed = true
+		}
+		canceled := h.inflight.Cancel(id)
+		return &CancelResult{Canceled: canceled || closed}, nil
 
 	case MethodGRPCServices:
 		var request struct {
@@ -444,10 +453,9 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 		return struct{}{}, nil
 
 	case MethodWSOpen:
-		var request struct {
-			wstool.OpenParams
-			RequestID string `json:"requestId"`
-		}
+		// requestId 由 OpenParams 自己解码：外层再声明一次同名字段会遮蔽内嵌
+		// 结构体的那个，导致会话拿到的 requestID 永远是空串。
+		var request wstool.OpenParams
 		if err := decode(params, &request); err != nil {
 			return nil, err
 		}
@@ -463,7 +471,7 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 				release()
 			}
 		}()
-		result, failure := h.ws.Open(ctx, request.OpenParams, release)
+		result, failure := h.ws.Open(ctx, request, release)
 		if failure != nil {
 			return nil, failure
 		}

@@ -33,6 +33,8 @@ type session struct {
 	queue        *streamq.Queue[Message]
 	now          func() time.Time
 	started      time.Time
+	// requestID 是发起这次握手的 ws/open 请求 ID，供 request/cancel 反查。
+	requestID    string
 	idleTimeout  time.Duration
 	maxDuration  time.Duration
 	pingInterval time.Duration

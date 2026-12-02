@@ -63,11 +63,6 @@ func TestWebSocketSessionThroughDispatch(t *testing.T) {
 		t.Fatalf("unexpected send result %+v", sent)
 	}
 
-	// 请求 context 已经转交给会话：取消 requestId 不该影响已建立的连接。
-	if _, failure := handler.Dispatch(MethodRequestCancel, mustJSON(t, map[string]any{"requestId": "ws-1"})); failure != nil {
-		t.Fatalf("cancel failed: %v", failure)
-	}
-
 	waited, failure := handler.Dispatch(MethodWSWait, mustJSON(t, map[string]any{
 		"streamId": streamID,
 		"waitMs":   5000,
@@ -80,8 +75,14 @@ func TestWebSocketSessionThroughDispatch(t *testing.T) {
 		t.Fatalf("unexpected wait result %+v", result)
 	}
 
-	if _, failure := handler.Dispatch(MethodWSClose, mustJSON(t, map[string]any{"streamId": streamID})); failure != nil {
-		t.Fatalf("close failed: %v", failure)
+	// 连接建立后请求 context 不再约束它，request/cancel 必须按 requestId 反查
+	// 会话并按正常关闭码收尾（P3-2）；否则取消对已建立的连接完全不起作用。
+	canceled, failure := handler.Dispatch(MethodRequestCancel, mustJSON(t, map[string]any{"requestId": "ws-1"}))
+	if failure != nil {
+		t.Fatalf("cancel failed: %v", failure)
+	}
+	if !canceled.(*CancelResult).Canceled {
+		t.Fatal("cancel must report that it closed the session")
 	}
 
 	ended, failure := handler.Dispatch(MethodWSWait, mustJSON(t, map[string]any{

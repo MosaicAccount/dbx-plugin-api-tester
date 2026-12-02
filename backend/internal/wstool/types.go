@@ -57,6 +57,11 @@ type OpenParams struct {
 	SkipTLSVerify bool              `json:"skipTlsVerify"`
 	IdleTimeoutMs int               `json:"idleTimeoutMs"`
 	MaxDurationMs int               `json:"maxDurationMs"`
+	// RequestID 是发起这次握手的 ws/open 请求 ID。
+	//
+	// 连接建立后请求 context 不再约束它，request/cancel 只能靠这个 ID 反查会话；
+	// 否则取消对已建立的连接完全不起作用。
+	RequestID string `json:"requestId"`
 }
 
 // OpenResult 是握手成功的返回：状态、响应头、协商结果与地址回显。

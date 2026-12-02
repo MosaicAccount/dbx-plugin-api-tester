@@ -17,6 +17,12 @@ type AdoptParams struct {
 	// IdleTimeoutMs 与 MaxDurationMs 为 0 时用默认值；界面 v1 不暴露这两个开关。
 	IdleTimeoutMs int `json:"idleTimeoutMs"`
 	MaxDurationMs int `json:"maxDurationMs"`
+	// RequestID 是发起这条流的 http/send 请求 ID。
+	//
+	// 会话接管请求生命周期后，request/cancel 仍要能按同一个 ID 找到它：否则
+	// 取消只会 cancel 掉 streamCtx，读循环以 read_error 收尾，用户看到的是
+	// "读取失败"而不是"已取消"。
+	RequestID string `json:"requestId"`
 }
 
 type AdoptResult struct {

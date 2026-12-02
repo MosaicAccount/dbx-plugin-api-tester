@@ -619,3 +619,79 @@ func TestHTTPSendStreamSurvivesHandshakeTimeout(t *testing.T) {
 		t.Fatalf("expected both events after the handshake timeout, got %d", events)
 	}
 }
+
+// request/cancel 对已建立的事件流会话必须按"用户主动终止"收尾（P3-2）。
+//
+// 会话接管请求生命周期后，inflight 里已经没有这条请求：只 cancel context 会让
+// 读循环以 read_error 收尾，用户看到的是"读取失败"而不是"已取消"。
+func TestCancelClosesAdoptedEventStream(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		// 保持连接不结束，等用例主动取消。
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	params, _ := json.Marshal(map[string]any{
+		"url":       server.URL,
+		"timeoutMs": 5000,
+		"requestId": "req-sse-1",
+	})
+	opened, pluginError := handler.Dispatch(MethodHTTPSend, params)
+	if pluginError != nil {
+		t.Fatalf("http send failed: %s", pluginError.Message)
+	}
+	sent := opened.(*HTTPSendResult)
+	if sent.Stream == nil || sent.Stream.StreamID == "" {
+		t.Fatalf("expected a stream result, got %#v", opened)
+	}
+
+	// 先取走首条事件，确认会话确实在跑。
+	rawWait, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID, "waitMs": 5000})
+	waited, pluginError := handler.Dispatch(MethodSSEStreamWait, rawWait)
+	if pluginError != nil {
+		t.Fatalf("sse wait failed: %s", pluginError.Message)
+	}
+	if batch := waited.(*ssetool.WaitResult); len(batch.Events) == 0 {
+		t.Fatalf("expected the first event, got %#v", batch)
+	}
+
+	rawCancel, _ := json.Marshal(map[string]any{"requestId": "req-sse-1"})
+	canceled, pluginError := handler.Dispatch(MethodRequestCancel, rawCancel)
+	if pluginError != nil {
+		t.Fatalf("cancel failed: %s", pluginError.Message)
+	}
+	if !canceled.(*CancelResult).Canceled {
+		t.Fatal("cancel must report that it closed the session")
+	}
+
+	// 收尾原因必须是 closed，而不是 read_error。
+	var ended *ssetool.WaitResult
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		rawWait, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID, "waitMs": 5000})
+		waited, pluginError := handler.Dispatch(MethodSSEStreamWait, rawWait)
+		if pluginError != nil {
+			// 会话已被 CloseByRequest 从表里摘掉，wait 找不到属正常收尾。
+			break
+		}
+		batch := waited.(*ssetool.WaitResult)
+		if batch.Ended {
+			ended = batch
+			break
+		}
+	}
+	if ended != nil && ended.Reason != ssetool.ReasonClosed {
+		t.Fatalf("expected reason %q, got %q (%s)", ssetool.ReasonClosed, ended.Reason, ended.Message)
+	}
+}
