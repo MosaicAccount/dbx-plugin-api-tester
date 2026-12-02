@@ -2367,7 +2367,7 @@ export async function sendHttp({ force = false } = {}) {
 
   // 重发前先关掉上一条事件流，避免 sidecar 里留着没人认领的会话。
   const previous = current().stream;
-  if (previous.id) void closeStreamOnBackend(streamCloseMethod(previous.kind), previous.id);
+  if (previous.id) void closeStreamOnBackend(streamProtocol(previous.kind), previous.id);
   streamGen += 1;
   update((st) => ({ ...st, stream: createStreamState() }));
 
@@ -2925,11 +2925,24 @@ function streamStatusText(status) {
  */
 const STREAM_CLOSE_METHODS = { grpc: "grpc/stream/close", sse: "sse/stream/close", ws: "ws/close" };
 
-/** 会话类型 → 对应的关闭 RPC；未知类型返回空串（不做收尾）。 */
-function streamCloseMethod(kind) {
-  return STREAM_CLOSE_METHODS[kind] || "";
+/**
+ * 会话类型 → 协议键。
+ *
+ * gRPC 的会话 `kind` 是流的方向（`server|client|bidi`），不是协议名；SSE / WS
+ * 的 `kind` 恰好等于协议键。所有"按会话类型选关闭方法"的地方都必须先过这一层，
+ * 否则 `bidi` 查不到方法、`sse/stream/close` 这类方法名再查一次表也会落空。
+ */
+function streamProtocol(kind) {
+  if (kind === "sse" || kind === "ws") return kind;
+  return kind ? "grpc" : "";
 }
 
+/** 会话类型 → 对应的关闭 RPC；未知类型返回空串（不做收尾）。 */
+function streamCloseMethod(kind) {
+  return STREAM_CLOSE_METHODS[streamProtocol(kind)] || "";
+}
+
+/** `protocol` 只接受协议键（`grpc|sse|ws`），调用方先用 streamProtocol 归一化。 */
 async function closeStreamOnBackend(protocol, id) {
   const method = STREAM_CLOSE_METHODS[protocol];
   if (!id || !method || !host.available) return;
@@ -2950,7 +2963,7 @@ export function resetStreamSession(note = "", keepTimeline = true) {
   streamGen += 1;
   const previous = streamOf();
   // 用会话自己的类型选关闭方法：setProtocol 可能已经改过 state.protocol。
-  if (previous.id) void closeStreamOnBackend(streamCloseMethod(previous.kind), previous.id);
+  if (previous.id) void closeStreamOnBackend(streamProtocol(previous.kind), previous.id);
   update((s) => {
     const timeline = !keepTimeline
       ? []
@@ -3085,7 +3098,7 @@ export async function connectGrpc() {
     if (gen !== streamGen) {
       // 建流本身已经成功，只是这期间用户切走了（换方法 / 目标 / 请求）。
       // 这条流已经没有人认领，必须自己关掉，否则 sidecar 里会一直留到空闲超时。
-      void closeStreamOnBackend(String(data?.streamId || ""));
+      void closeStreamOnBackend("grpc", String(data?.streamId || ""));
       return false;
     }
     const id = String(data?.streamId || "");
@@ -3882,6 +3895,7 @@ function flushStreamOnUnload() {
   const id = stream.id;
   if (!id || !host.available) return;
   const method = streamCloseMethod(stream.kind);
+  if (!method) return;
   try {
     // 不 await：页面正在销毁，拿不到结果，也没有需要恢复的状态。
     void host.invoke(method, { streamId: id }, { timeoutMs: 2000 });
