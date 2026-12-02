@@ -72,6 +72,17 @@ export const STREAM_DURATION_MIN = 60000;
 export const STREAM_DURATION_MAX = 7200000;
 
 /**
+ * WebSocket 的限额，必须与 backend/internal/wstool 保持一致。
+ *
+ * 握手超时沿用 HTTP 的默认值与上限（同一处输入不该按协议给出两个数）；
+ * 单条消息 1 MB 是 v1 的既定边界：超过就由 sidecar 以 1009 结束会话。
+ */
+export const WS_TIMEOUT_DEFAULT = 30000;
+export const WS_MESSAGE_LIMIT = 1024 * 1024;
+/** 子协议候选的数量上限；再多只是把握手头写长，没有实际意义。 */
+export const WS_SUBPROTOCOL_LIMIT = 16;
+
+/**
  * 把响应体流式保存到本地文件时的限额。
  *
  * 大小未知，所以走"边收边写"：每次从 sidecar 读一块、写一块，内存里只留一块。
@@ -176,7 +187,7 @@ export function normalizeBodyType(id) {
  * 这两种标准方法就永远没法新建。更冷门的方法用下拉里的「自定义方法」入口。
  */
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"];
-export const PROTOCOLS = ["http", "grpc"];
+export const PROTOCOLS = ["http", "grpc", "ws"];
 
 /** @returns {{ name: string, value: string, enabled: boolean }} */
 export function blankKV() {
@@ -222,6 +233,50 @@ export function defaultGrpc(settings) {
     services: [],
     methods: [],
   };
+}
+
+/**
+ * WebSocket 请求的默认配置。
+ *
+ * 与 http / grpc 平级、独立成块：WS 没有 method/body，URL 是 ws:// 或 wss://，
+ * 把它塞进 HTTP 表单只会让两边的语义都变模糊（见 docs/WebSocket 支持设计.md）。
+ */
+export function defaultWs(settings) {
+  return {
+    url: "",
+    // 握手头与子协议是两件事：子协议必须走独立字段，不能用头重复设置。
+    headers: [blankKV()],
+    subprotocols: [],
+    // 消息编辑器的内容随请求保存：重开草稿后还能直接再发一次。
+    messageText: "",
+    timeoutMs: clampNumber(settings?.httpTimeoutMs, WS_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX),
+    skipTlsVerify: false,
+  };
+}
+
+/**
+ * 把用户输入的一串子协议收敛成合法数组。
+ *
+ * 界面用一个逗号分隔的输入框收集候选（比再做一个键值编辑器省一层交互），
+ * 这里负责切分、去重、丢空项；非法 token 留给后端报 -32602，
+ * 前端不再重复实现一遍 RFC 7230 的 token 规则。
+ */
+export function normalizeSubprotocols(value) {
+  // 逗号可能是全角：中文输入法下用户很容易打出「，」，它同样是分隔符而不是内容。
+  const list = Array.isArray(value) ? value : String(value ?? "").split(/[\s,，]+/);
+  const result = [];
+  for (const item of list) {
+    const name = String(item ?? "").trim();
+    if (!name || result.includes(name)) continue;
+    if (result.length >= WS_SUBPROTOCOL_LIMIT) break;
+    result.push(name);
+  }
+  return result;
+}
+
+/** 子协议数组 → 输入框里的展示文本。 */
+export function subprotocolsText(value) {
+  return normalizeSubprotocols(value).join(", ");
 }
 
 /** 交互式会话的时限选项，随请求快照一起保存。 */
@@ -520,6 +575,37 @@ export function resolveGrpcTemplates(grpc, variables) {
     });
   const messages = (Array.isArray(source.messages) ? source.messages : []).map((text) => resolve(text));
   return { grpc: { ...source, target: resolve(source.target), metadata: resolveRows(source.metadata), messages }, missing };
+}
+
+/**
+ * 展开 WebSocket 请求里的变量（URL、握手头、子协议、消息正文）。
+ *
+ * 与 HTTP / gRPC 的展开共用 resolveTemplate：缺失变量在发送前统一提示，
+ * 状态里始终保留 `{{name}}` 原文，换环境重放才有意义。
+ */
+export function resolveWsTemplates(ws, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  const source = ws && typeof ws === "object" ? ws : {};
+  const missing = [];
+  const resolve = (value) => {
+    const result = resolveTemplate(value, map);
+    collectMissing(missing, result);
+    return result.text;
+  };
+  const headers = (Array.isArray(source.headers) ? source.headers : []).map((row) => {
+    if (!row || typeof row !== "object") return row;
+    return { ...row, name: resolve(row.name), value: resolve(row.value) };
+  });
+  return {
+    ws: {
+      ...source,
+      url: resolve(source.url),
+      headers,
+      subprotocols: normalizeSubprotocols(source.subprotocols).map((name) => resolve(name)),
+      messageText: resolve(source.messageText),
+    },
+    missing,
+  };
 }
 
 /** 变量名的合法性；空串表示合法。 */
@@ -1477,12 +1563,14 @@ export function applySnapshot(snapshot, settings) {
     protocol: "http",
     http: defaultHttp(defaults),
     grpc: defaultGrpc(defaults),
+    ws: defaultWs(defaults),
     responseTab: "body",
   };
   if (!snapshot || typeof snapshot !== "object") return next;
 
   // 旧版本把 SSE 存成独立协议；配置就是 http 那一块，直接按 HTTP 加载。
   if (snapshot.protocol === "grpc") next.protocol = "grpc";
+  if (snapshot.protocol === "ws") next.protocol = "ws";
 
   const http = snapshot.http && typeof snapshot.http === "object" ? snapshot.http : {};
   const rawBodyType = typeof http.bodyType === "string" ? http.bodyType : "none";
@@ -1522,6 +1610,18 @@ export function applySnapshot(snapshot, settings) {
     tls: Boolean(grpc.tls),
     skipTlsVerify: Boolean(grpc.skipTlsVerify),
     stream: normalizeStreamOptions(grpc.stream),
+  };
+
+  // WS 块在旧快照里不存在：给默认值即可，界面会显示一个空表单而不是报错。
+  const ws = snapshot.ws && typeof snapshot.ws === "object" ? snapshot.ws : {};
+  next.ws = {
+    ...defaultWs(defaults),
+    url: typeof ws.url === "string" ? ws.url : "",
+    headers: normalizeKV(ws.headers),
+    subprotocols: normalizeSubprotocols(ws.subprotocols),
+    messageText: typeof ws.messageText === "string" ? ws.messageText : "",
+    timeoutMs: clampNumber(ws.timeoutMs, defaults.httpTimeoutMs, 1, TIMEOUT_MAX),
+    skipTlsVerify: Boolean(ws.skipTlsVerify),
   };
 
   // "request" 是「实际请求」页：快照里保留，回看历史时仍停在原来那一页。
@@ -1572,6 +1672,14 @@ export function toSnapshot(state) {
       timeoutMs: state.grpc.timeoutMs,
       stream: normalizeStreamOptions(state.grpc.stream),
     },
+    ws: {
+      url: state.ws.url,
+      headers: state.ws.headers.map((row) => ({ ...row })),
+      subprotocols: normalizeSubprotocols(state.ws.subprotocols),
+      messageText: state.ws.messageText,
+      timeoutMs: state.ws.timeoutMs,
+      skipTlsVerify: state.ws.skipTlsVerify,
+    },
     responseTab: state.responseTab,
   };
 }
@@ -1597,6 +1705,8 @@ export function fitHistoryPayload(payload, limit = SAVE_LIMIT) {
   const trimmed = { ...payload, historyTruncated: true };
   if (payload?.http) trimmed.http = { ...payload.http, bodyText: "", formRows: [] };
   if (payload?.grpc) trimmed.grpc = { ...payload.grpc, messages: [] };
+  // WS 的消息正文同样只是附录：地址、握手头与子协议才是要留着复用的部分。
+  if (payload?.ws) trimmed.ws = { ...payload.ws, messageText: "" };
   let trimmedSize = 0;
   try {
     trimmedSize = byteLength(JSON.stringify(trimmed));
@@ -1612,6 +1722,17 @@ export function summarize(payload, untitled) {
     const grpc = payload.grpc || {};
     if (grpc.service && grpc.method) return truncate(`${grpc.service}/${grpc.method}`, 54);
     return truncate(grpc.method || grpc.target || untitled, 54);
+  }
+  if (payload.protocol === "ws") {
+    const raw = String(payload.ws?.url || "").trim();
+    if (!raw) return truncate(untitled, 54);
+    try {
+      const parsed = new URL(raw);
+      return truncate(`${parsed.host}${parsed.pathname}${parsed.search}` || raw, 54);
+    } catch {
+      // 非法 URL 就直接用原文，摘要不需要报错。
+      return truncate(raw, 54);
+    }
   }
   const http = payload.http || {};
   let path = http.url || "";
@@ -1632,6 +1753,8 @@ export function summarize(payload, untitled) {
 export function requestMethod(payload) {
   if (!payload) return "";
   if (payload.protocol === "grpc") return String(payload.grpc?.method || "").trim();
+  // WS 没有 HTTP 动词：侧栏不该为它编一个 GET 出来。
+  if (payload.protocol === "ws") return "";
   return String(payload.http?.method || "GET").trim().toUpperCase();
 }
 
@@ -1658,12 +1781,16 @@ export function entryMethod(item) {
  * 协议标签色名：HTTP / gRPC / SSE 各一种，由样式表映射到主题 token。
  */
 export function protocolTone(protocol) {
-  return protocol === "grpc" ? "grpc" : "http";
+  if (protocol === "grpc") return "grpc";
+  if (protocol === "ws") return "ws";
+  return "http";
 }
 
 /** 协议徽标文案：列表里空间有限，统一用大写短标签。 */
 export function protocolLabel(protocol) {
-  return protocol === "grpc" ? "GRPC" : "HTTP";
+  if (protocol === "grpc") return "GRPC";
+  if (protocol === "ws") return "WS";
+  return "HTTP";
 }
 
 /**
@@ -1876,6 +2003,16 @@ export function historyTitle(item) {
 
 /** 保存对话框里的建议名称。 */
 export function suggestName(payload, untitled) {
+  if (payload.protocol === "ws") {
+    const raw = String(payload.ws?.url || "").trim();
+    if (!raw) return untitled;
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.host}${parsed.pathname || "/"}`;
+    } catch {
+      return truncate(raw, 48);
+    }
+  }
   if (payload.protocol === "grpc") {
     const grpc = payload.grpc || {};
     if (grpc.service && grpc.method) return `${grpc.service}/${grpc.method}`;
@@ -1943,6 +2080,8 @@ export const ERROR_HINT_KEYS = {
   connection: "hintConnect",
   auth: "hintAuth",
   proto: "hintProto",
+  // WebSocket 协议层面的拒绝/违例（非 101、帧非法、消息超限），与 .proto 编译失败区分开。
+  protocol: "hintProtocol",
   // 下载专用的分类：非 2xx 由 download/start 直接 reject，响应体没有保存。
   status: "hintStatus",
   // 重定向次数超过上限：不是网络故障，提示要指向"调高上限或关掉跟随"。

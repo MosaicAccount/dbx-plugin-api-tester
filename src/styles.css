@@ -30,6 +30,8 @@
   --proto-http-fg: #ffffff;
   --proto-grpc: #7c3aed;
   --proto-grpc-fg: #ffffff;
+  --proto-ws: #b45309;
+  --proto-ws-fg: #ffffff;
   --tag-get: #047857;
   --tag-get-bg: color-mix(in srgb, #047857 12%, transparent);
   --tag-post: #1d4ed8;
@@ -63,6 +65,8 @@
   --proto-http-fg: #06201d;
   --proto-grpc: #a78bfa;
   --proto-grpc-fg: #1b1035;
+  --proto-ws: #fbbf24;
+  --proto-ws-fg: #2b1a02;
   --tag-get: #86efac;
   --tag-get-bg: color-mix(in srgb, #86efac 16%, transparent);
   --tag-post: #93c5fd;
@@ -102,6 +106,8 @@
     --proto-http-fg: #06201d;
     --proto-grpc: #a78bfa;
     --proto-grpc-fg: #1b1035;
+    --proto-ws: #fbbf24;
+    --proto-ws-fg: #2b1a02;
     --tag-get: #86efac;
     --tag-get-bg: color-mix(in srgb, #86efac 16%, transparent);
     --tag-post: #93c5fd;
@@ -548,6 +554,11 @@ textarea {
 .proto-badge.is-grpc {
   background: var(--proto-grpc);
   color: var(--proto-grpc-fg);
+}
+
+.proto-badge.is-ws {
+  background: var(--proto-ws);
+  color: var(--proto-ws-fg);
 }
 
 /* 未知动词（TRACE、PROPFIND、自定义方法……）直接使用这一组中性色：

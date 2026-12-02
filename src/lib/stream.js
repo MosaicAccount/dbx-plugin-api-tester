@@ -1,8 +1,8 @@
 /**
  * 流式会话的共享状态与纯函数。
  *
- * gRPC 交互式流与 SSE 共用：状态形状、时间线截断、相对时间只保留一份。
- * 这里不碰 DOM、不碰宿主，能被 tests/ 直接测。
+ * gRPC 交互式流、SSE 与 WebSocket 共用：状态形状、时间线截断、相对时间、
+ * 结束原因文案只保留一份。这里不碰 DOM、不碰宿主，能被 tests/ 直接测。
  */
 
 /** 时间线最多保留的条目数；现在还会按字节上限收一次（见 appendTimeline）。 */
@@ -11,8 +11,9 @@ export const STREAM_TIMELINE_LIMIT = 400;
 export function createStreamState() {
   return {
     id: "",
-    kind: "", // server | client | bidi | sse
-    state: "idle", // idle | connecting | open | halfClosed | ended | error
+    kind: "", // server | client | bidi | sse | ws
+    // closing 只有 WS 会用：已经发出 close 帧、还在等对端 echo 的中间态。
+    state: "idle", // idle | connecting | open | closing | halfClosed | ended | error
     outSeq: 0,
     inSeq: 0,
     /** 消息下标 → 该消息实际发出的 outSeq。 */
@@ -33,6 +34,13 @@ export function createStreamState() {
     reason: "",
     /** idle / expired 的实际时限，文案据此生成。 */
     limitMs: 0,
+    /** 对端关闭码与原因（WS 用）：{ code, reason, clean }。 */
+    close: null,
+    /** WS 握手元数据：{ status, statusText, headers, subprotocol, extensions, url, elapsedMs }。 */
+    handshake: null,
+    /** gRPC 流式调用的响应 header / trailer，终态时由 wait 返回一次。 */
+    metadata: [],
+    trailers: [],
   };
 }
 
@@ -71,4 +79,39 @@ export function sseEndKey(reason) {
 export function sseEndText(t, reason, limitMs = 0) {
   const minutes = Math.max(1, Math.round((Number(limitMs) || 0) / 60000));
   return t(sseEndKey(reason), { minutes });
+}
+
+/** WebSocket 结束原因对应的 i18n key（与 backend/internal/wstool 的原因码一一对应）。 */
+const WS_END_KEYS = {
+  closed: "wsEndClosed",
+  peer_closed: "wsEndPeerClosed",
+  idle: "wsEndIdle",
+  expired: "wsEndExpired",
+  overflow: "wsEndOverflow",
+  heartbeat: "wsEndHeartbeat",
+  read_error: "wsEndReadError",
+};
+
+export function wsEndKey(reason) {
+  return WS_END_KEYS[reason] || "wsEndUnknown";
+}
+
+/**
+ * WebSocket 结束行文案。
+ *
+ * 关闭码比原因码更能解释"为什么断"，所以优先按关闭码给出具体结论：
+ * 1009 = 单条消息超限、1013 = 界面取不过来、1006 = 没收到关闭帧的异常断开。
+ * 其余情况才回落到原因码。
+ */
+export function wsEndText(t, reason, close = null, limitMs = 0) {
+  const code = Number(close?.code) || 0;
+  const minutes = Math.max(1, Math.round((Number(limitMs) || 0) / 60000));
+  if (code === 1009) return t("wsEndMessageTooBig");
+  if (code === 1013 || reason === "overflow") return t("wsEndOverflow");
+  if (reason === "peer_closed") {
+    if (code === 1000 || code === 1001) return t("wsEndPeerClosed", { code });
+    return t("wsEndPeerAbnormal", { code: code || 1006 });
+  }
+  if (reason === "closed") return t("wsEndClosed", { code: code || 1000 });
+  return t(wsEndKey(reason), { minutes, code, reason });
 }

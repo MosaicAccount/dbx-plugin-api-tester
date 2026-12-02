@@ -7,42 +7,58 @@
    */
   import { highlightJSON, prettyJSON } from "../lib/format.js";
   import { formatBytes } from "../lib/model.js";
-  import { sseEndText } from "../lib/stream.js";
+  import { sseEndText, wsEndText } from "../lib/stream.js";
 
   let { t, stream = null } = $props();
 
   const isSse = $derived(stream?.kind === "sse");
+  const isWs = $derived(stream?.kind === "ws");
   const timeline = $derived(Array.isArray(stream?.timeline) ? stream.timeline : []);
   const tone = $derived(stream?.state === "error" ? "err" : stream?.state === "ended" ? "done" : "live");
 
   const stateLabel = $derived.by(() => {
     switch (stream?.state) {
       case "connecting":
-        return t("connecting");
+        // WS 的「连接中 / 已连接」只在这里出现一次：请求行不再重复一个徽标。
+        return isWs ? t("wsStateConnecting") : t("connecting");
       case "open":
         if (isSse) return t("sseReceiving");
+        if (isWs) return t("wsStateOpen");
         return stream?.kind === "server" ? t("streamReceiving") : t("streamOpen");
+      case "closing":
+        // WS 独有：关闭帧已发出、正在等对端 echo。
+        return t("wsStateClosing");
       case "halfClosed":
         return stream?.kind === "client" ? t("streamWaitingReply") : t("streamHalfClosed");
       case "ended":
-        // SSE 的终态原因就写在状态行里：用户不必去别处找"为什么停了"。
+        // 状态栏只放一个短词：完整原因（关闭码、空闲时长）在时间线末尾的收尾行里，
+        // 这里再写一整句会把状态栏撑成两行，反而看不清"现在是什么状态"。
+        if (isWs) return t("wsStateEnded");
         return isSse && stream?.reason ? sseEndText(t, stream.reason, stream.limitMs) : t("streamEnded");
       case "error":
-        return t("streamError");
+        return isWs ? t("wsStateError") : t("streamError");
       default:
         return "";
     }
   });
 
-  const kindLabel = $derived.by(() => {
-    if (isSse) return t("sseStream");
-    if (stream?.kind === "server") return t("serverStreaming");
-    if (stream?.kind === "bidi") return t("bidiStreaming");
-    return t("clientStreaming");
+  /** 状态栏里的紧凑补充信息：WS 结束时只放关闭码，完整解释留给收尾行。 */
+  const stateDetail = $derived.by(() => {
+    if (!isWs || stream?.state !== "ended") return "";
+    const code = Number(stream?.close?.code) || 0;
+    return code ? String(code) : "";
   });
 
   const counts = $derived.by(() => {
     if (isSse) return stream?.inSeq ? t("sseEventCount", { count: stream.inSeq }) : "";
+    if (isWs) {
+      const received = Number(stream?.inSeq) || 0;
+      const sent = Number(stream?.outSeq) || 0;
+      if (sent && received) return t("streamCounts", { sent, received });
+      if (sent) return t("streamSentCount", { count: sent });
+      if (received) return t("streamReceivedCount", { count: received });
+      return "";
+    }
     const sent = Number(stream?.outSeq) || 0;
     const received = Number(stream?.inSeq) || 0;
     if (stream?.kind === "server") return received ? t("streamReceivedCount", { count: received }) : "";
@@ -87,13 +103,19 @@
 </script>
 
 <div class="timeline" role="log" aria-live="polite" aria-label={t("response")}>
+  <!--
+    状态栏只放一行：主状态 + 关闭码 + 计数。
+    协商到的子协议不在这里重复：「响应头」页已经逐条列出
+    Sec-WebSocket-Protocol 原文，状态栏再放一份只会挤占宽度。
+  -->
   <div class="timeline-head">
     <span class="timeline-dot" data-tone={tone} aria-hidden="true"></span>
     <span class="timeline-state" data-tone={tone}>{stateLabel}</span>
-    {#if stream?.kind}
-      <span class="timeline-kind">{kindLabel}</span>
+    {#if stateDetail}
+      <span class="timeline-code" title={t("wsCloseCode")}>{stateDetail}</span>
     {/if}
     {#if counts}
+      <span class="timeline-sep" aria-hidden="true">·</span>
       <span class="timeline-counts">{counts}</span>
     {/if}
     <span class="grow"></span>
@@ -114,7 +136,11 @@
 
   {#if timeline.length === 0}
     <p class="timeline-empty">
-      {isSse ? t("sseWaitingEvents") : stream?.kind === "server" ? t("streamWaitingPush") : t("streamNoMessages")}
+      {#if isWs}
+        {stream?.state === "open" ? t("wsWaitingPush") : t("wsNotConnected")}
+      {:else}
+        {isSse ? t("sseWaitingEvents") : stream?.kind === "server" ? t("streamWaitingPush") : t("streamNoMessages")}
+      {/if}
     </p>
   {:else}
     <ol class="timeline-list">
@@ -129,7 +155,13 @@
                   {isSse ? t("sseStreamEnded") : entry.ok ? t("streamStatusOk") : t("streamStatusFailed")}
                 </span>
                 <span class="tl-final-code">
-                  {isSse ? sseEndText(t, entry.reason, entry.limitMs) : entry.status?.name || "status"}
+                  {#if isSse}
+                    {sseEndText(t, entry.reason, entry.limitMs)}
+                  {:else if isWs}
+                    {wsEndText(t, entry.reason, entry.close, entry.limitMs)}
+                  {:else}
+                    {entry.status?.name || "status"}
+                  {/if}
                 </span>
                 <span class="grow"></span>
                 {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
@@ -166,11 +198,21 @@
             <div class="tl-card" data-type={entry.type}>
               <div class="tl-head">
                 <span class="tl-tag" data-type={entry.type}>{entryTag(entry)}</span>
-                <span class="tl-seq">#{entry.seq}</span>
+                <span class="tl-seq">{entry.seq ? `#${entry.seq}` : ""}</span>
+                {#if entry.kind === "binary"}
+                  <span class="tl-meta">{t("wsBinaryTag")}</span>
+                {/if}
+                {#if entry.pending}
+                  <span class="tl-warn">{t("wsSending")}</span>
+                {/if}
                 <span class="grow"></span>
+                {#if entry.bytes > 0}<span class="tl-meta">{formatBytes(entry.bytes)}</span>{/if}
                 {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
               </div>
-              {#if entry.text}
+              {#if entry.kind === "binary"}
+                <!-- v1 只展示大小：把二进制帧塞进 JSON-RPC 桥会把内存和延迟一起放大。 -->
+                <p class="tl-empty-data">{t("wsBinaryMessage", { size: formatBytes(entry.bytes) })}</p>
+              {:else if entry.text}
                 {@const html = bodyHTML(entry)}
                 {#if html}
                   <pre class="tl-code">{@html html}</pre>
@@ -246,23 +288,37 @@
   }
 
   .timeline-state {
+    flex: none;
     font-weight: 600;
     color: var(--fg);
+    white-space: nowrap;
   }
 
   .timeline-state[data-tone="err"] {
     color: var(--danger);
   }
 
-  .timeline-kind {
-    padding: 1px 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
+  /* 关闭码跟在状态后面，等宽数字 + 弱化底色，读起来像「已断开 1000」而不是另一个标签。 */
+  .timeline-code {
+    flex: none;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--fg) 7%, transparent);
+    font-family: var(--font-mono);
     font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
     color: var(--muted);
   }
 
+  /* 次要信息用「·」分隔的纯文本：不再各占一个描边胶囊，状态栏保持单行。 */
+  .timeline-sep {
+    flex: none;
+    color: color-mix(in srgb, var(--muted) 55%, transparent);
+  }
+
   .timeline-counts {
+    flex: none;
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
 
@@ -482,7 +538,8 @@
       padding: 8px 10px;
     }
 
-    .timeline-kind {
+    /* 窄屏优先保住状态与计数：分隔符可以省略。 */
+    .timeline-sep {
       display: none;
     }
   }

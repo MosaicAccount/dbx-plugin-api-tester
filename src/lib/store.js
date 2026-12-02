@@ -1,7 +1,7 @@
 import { writable, get } from "svelte/store";
 import * as host from "./host.js";
 import { translator } from "./i18n.js";
-import { appendTimeline, createStreamState, relativeAt, sseEndText } from "./stream.js";
+import { appendTimeline, createStreamState, relativeAt, sseEndText, wsEndText } from "./stream.js";
 import {
   activeEnvironment,
   activeVariables,
@@ -21,6 +21,7 @@ import {
   defaultGrpc,
   defaultHttp,
   defaultSettings,
+  defaultWs,
   defaultVariables,
   describeErrorKind,
   DOWNLOAD_CHUNK_DEFAULT,
@@ -58,9 +59,11 @@ import {
   PROTO_FILE_COUNT_LIMIT,
   PROTO_FILE_LIMIT,
   PROTO_TOTAL_LIMIT,
+  normalizeSubprotocols,
   requestMethod,
   resolveGrpcTemplates,
   resolveHttpTemplates,
+  resolveWsTemplates,
   safeFileName,
   SAVE_LIMIT,
   STREAM_DURATION_DEFAULT,
@@ -82,6 +85,8 @@ import {
   variablesBudgetIssue,
   variableNameIssue,
   variableRowsIssue,
+  WS_MESSAGE_LIMIT,
+  WS_TIMEOUT_DEFAULT,
 } from "./model.js";
 import { responseText } from "./format.js";
 
@@ -108,6 +113,7 @@ function createInitialState() {
     activeFolder: "",
     http: defaultHttp(),
     grpc: defaultGrpc(),
+    ws: defaultWs(),
     /** 新建请求使用的默认超时；单个请求可在「选项」里覆盖。 */
     settings: defaultSettings(),
     /**
@@ -816,6 +822,7 @@ export function applySnapshotToState(snapshot) {
     protocol: normalized.protocol,
     http: normalized.http,
     grpc: normalized.grpc,
+    ws: normalized.ws,
     responseTab: normalized.responseTab,
     bodyIssue: null,
     // 切换请求时清掉上一次的发现结果，避免把 A 服务的 method 用到 B 服务上。
@@ -863,7 +870,7 @@ async function hydrateGrpcMethods() {
 // ---------------------------------------------------------------------------
 
 export function setProtocol(protocol) {
-  if (protocol !== "http" && protocol !== "grpc") return;
+  if (protocol !== "http" && protocol !== "grpc" && protocol !== "ws") return;
   if (current().protocol !== protocol) resetStreamSession("", false);
   update((s) => ({
     ...s,
@@ -882,6 +889,11 @@ export function patchHttp(patch) {
     bodyIssue: "bodyText" in patch || "bodyType" in patch || "method" in patch ? null : s.bodyIssue,
     http: { ...s.http, ...patch },
   }));
+  scheduleDraftPersist();
+}
+
+export function patchWs(patch) {
+  update((s) => ({ ...s, ws: { ...s.ws, ...patch } }));
   scheduleDraftPersist();
 }
 
@@ -1366,6 +1378,7 @@ export function newRequest(folder) {
     activeFolder: target,
     http: defaultHttp(s.settings),
     grpc: defaultGrpc(s.settings),
+    ws: defaultWs(s.settings),
     response: null,
     responseTab: "body",
   }));
@@ -1517,7 +1530,14 @@ function historySnapshot(payload) {
 /** 记录一条历史。相同内容连续发送时不重复记录。 */
 async function addHistory(rawPayload) {
   let payload = historySnapshot(rawPayload);
-  const signature = JSON.stringify({ protocol: payload.protocol, http: payload.http, grpc: payload.grpc });
+  // WS 没有 method/body，URL 与握手头就是它的全部身份：签名必须带上 ws 块，
+  // 否则连两个不同地址会被误判成"重复发送"而不记历史。
+  const signature = JSON.stringify({
+    protocol: payload.protocol,
+    http: payload.http,
+    grpc: payload.grpc,
+    ws: payload.ws,
+  });
   const index = current().historyIndex;
   if (index[0] && index[0].signature === signature) return;
 
@@ -2196,8 +2216,9 @@ function finishRun(run, response) {
 export async function cancelCurrentRequest() {
   const run = activeRun;
   const s = current();
-  // 事件流已经建好：终止是关会话，不是取消一次早就结束的请求。
+  // 事件流 / WebSocket 已经建好：终止是关会话，不是取消一次早就结束的请求。
   if (s.stream.kind === "sse" && s.stream.id && !s.sending) return stopHttpStream();
+  if (s.stream.kind === "ws" && s.stream.id && !s.sending) return closeWs();
   if (!run || s.canceling || (!s.sending && !s.discovering) || !host.available) return false;
 
   update((st) => ({ ...st, canceling: true }));
@@ -2346,7 +2367,7 @@ export async function sendHttp({ force = false } = {}) {
 
   // 重发前先关掉上一条事件流，避免 sidecar 里留着没人认领的会话。
   const previous = current().stream;
-  if (previous.id) void closeStreamOnBackend(previous.kind === "sse" ? "sse" : "grpc", previous.id);
+  if (previous.id) void closeStreamOnBackend(streamCloseMethod(previous.kind), previous.id);
   streamGen += 1;
   update((st) => ({ ...st, stream: createStreamState() }));
 
@@ -2896,7 +2917,12 @@ function streamStatusText(status) {
  * 失败一律忽略：切换请求、关闭面板时不该因为收尾失败弹错误；真正的泄漏由
  * sidecar 的空闲回收兜底。
  */
-const STREAM_CLOSE_METHODS = { grpc: "grpc/stream/close", sse: "sse/stream/close" };
+const STREAM_CLOSE_METHODS = { grpc: "grpc/stream/close", sse: "sse/stream/close", ws: "ws/close" };
+
+/** 会话类型 → 对应的关闭 RPC；未知类型返回空串（不做收尾）。 */
+function streamCloseMethod(kind) {
+  return STREAM_CLOSE_METHODS[kind] || "";
+}
 
 async function closeStreamOnBackend(protocol, id) {
   const method = STREAM_CLOSE_METHODS[protocol];
@@ -2918,7 +2944,7 @@ export function resetStreamSession(note = "", keepTimeline = true) {
   streamGen += 1;
   const previous = streamOf();
   // 用会话自己的类型选关闭方法：setProtocol 可能已经改过 state.protocol。
-  if (previous.id) void closeStreamOnBackend(previous.kind === "sse" ? "sse" : "grpc", previous.id);
+  if (previous.id) void closeStreamOnBackend(streamCloseMethod(previous.kind), previous.id);
   update((s) => {
     const timeline = !keepTimeline
       ? []
@@ -3217,6 +3243,9 @@ function applyWaitResult(data) {
     patch.state = "ended";
     patch.status = data?.status || null;
     patch.waitingSince = 0;
+    // 流式调用的 header/trailer 只在终态返回一次：存进 stream 供「响应元数据」页展示。
+    patch.metadata = Array.isArray(data?.metadata) ? data.metadata : [];
+    patch.trailers = Array.isArray(data?.trailers) ? data.trailers : [];
   }
   update((s) => ({ ...s, stream: { ...s.stream, ...patch } }));
   pushTimeline(entries);
@@ -3418,7 +3447,8 @@ function beginHttpStream(data) {
     discovering: false,
     canceling: false,
     response: { protocol: "http", kind: "done", data },
-    responseTab: "headers",
+    // 事件流的内容就是时间线：默认停在「消息」页，响应头仍然可以点开。
+    responseTab: "body",
     stream: { ...createStreamState(), kind: "sse", state: "open", id, startedAt: Date.now() },
   }));
 
@@ -3454,6 +3484,372 @@ export async function stopHttpStream() {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// WebSocket：独立会话 + 单飞 wait
+// ---------------------------------------------------------------------------
+//
+// 与 SSE 的最大差别在"连接就是会话"：没有响应体，连接建立后一直双向收发，
+// 直到用户断开或对端关闭。所以这里自己一套状态机（多一个 closing），
+// 但复用 createStreamState / appendTimeline / streamGen 与时间线渲染。
+
+const WS_WAIT_MS = 20000;
+/** 只有意外停止才弹 toast：用户主动断开和对端正常关闭不该再打断一次。 */
+const WS_END_TOAST_LEVELS = { idle: "warn", expired: "warn", overflow: "warn", heartbeat: "warn", read_error: "error" };
+
+/** 把一条 wait 返回的消息转成时间线条目。 */
+function wsMessageEntry(message) {
+  return {
+    type: message?.dir === "out" ? "out" : "in",
+    seq: Number(message?.seq) || 0,
+    at: Number(message?.at) || 0,
+    kind: message?.kind === "binary" ? "binary" : "text",
+    bytes: Number(message?.bytes) || 0,
+    text: String(message?.text ?? ""),
+  };
+}
+
+/** 正常收尾：用户终止，或对端用 1000/1001 正常关闭。 */
+function wsCloseOK(reason, close) {
+  if (reason === "closed") return true;
+  if (reason !== "peer_closed") return false;
+  const code = Number(close?.code) || 0;
+  return code === 1000 || code === 1001;
+}
+
+/**
+ * 把一批入站消息合并进时间线，结束原因单独记一条状态行。
+ *
+ * 结束但队列里还有消息时后端会先把消息发完（ended=false），所以这里不用
+ * 自己排空；收到 ended 时时间线里已经是完整的一批。
+ */
+function applyWsBatch(batch) {
+  if (!batch) return;
+
+  const entries = Array.isArray(batch.messages) ? batch.messages.map(wsMessageEntry) : [];
+  const ended = Boolean(batch.ended);
+  const reason = String(batch.reason || "");
+  const close = batch.close || null;
+  const limitMs = Number(batch.limitMs) || 0;
+  const message = String(batch.message || "");
+
+  update((s) => {
+    const next = appendTimeline(s.stream.timeline, entries);
+    const timeline = ended
+      ? [
+          ...next.timeline,
+          {
+            type: "status",
+            at: relativeAt(s.stream.startedAt),
+            ok: wsCloseOK(reason, close),
+            reason,
+            close,
+            limitMs,
+            message,
+          },
+        ]
+      : next.timeline;
+    return {
+      ...s,
+      stream: {
+        ...s.stream,
+        timeline,
+        inSeq: Number(batch.inSeq) || s.stream.inSeq,
+        outSeq: Number(batch.outSeq) || s.stream.outSeq,
+        dropped: Number(batch.dropped) || 0,
+        omitted: s.stream.omitted + next.omitted,
+        ...(ended
+          ? { id: "", state: "ended", reason, close, limitMs, error: reason === "read_error" ? message : null }
+          : {}),
+      },
+    };
+  });
+
+  if (ended) {
+    const level = WS_END_TOAST_LEVELS[reason];
+    if (level && !wsCloseOK(reason, close)) {
+      showToast(message || wsEndText(t, reason, close, limitMs), level);
+    }
+  }
+}
+
+/**
+ * 接收循环：单飞的 ws/wait，超时就再挂起一次。
+ *
+ * 与 SSE 的结构一致：没有消息时它挂在 sidecar 里等待，不空转也不丢帧。
+ */
+async function receiveWsLoop(gen, id) {
+  if (current().stream.receiving) return;
+  patchStream({ receiving: true });
+  try {
+    while (gen === streamGen) {
+      const stream = current().stream;
+      if (stream.id !== id) return;
+      if (stream.state !== "open" && stream.state !== "closing") return;
+
+      let batch;
+      try {
+        batch = await host.invoke(
+          "ws/wait",
+          { streamId: id, waitMs: WS_WAIT_MS },
+          { timeoutMs: Math.min(118000, WS_WAIT_MS + 10000) },
+        );
+      } catch (error) {
+        if (gen !== streamGen) return;
+        if (describeErrorKind(error) === "canceled") return;
+        const message = errorMessage(error, t("streamReadFailed"));
+        patchStream({ state: "error", error: message });
+        pushTimeline([timelineEntry("error", { text: message })]);
+        showToast(message, "error");
+        return;
+      }
+
+      if (gen !== streamGen) return;
+      applyWsBatch(batch);
+      if (batch?.ended) return;
+    }
+  } finally {
+    if (gen === streamGen) patchStream({ receiving: false });
+  }
+}
+
+/**
+ * 建立 WebSocket 连接。
+ *
+ * 复用 beginRun：握手阶段同样可以终止（request/cancel 会 cancel 握手 context），
+ * 按钮与加载态的语义和 HTTP / gRPC 完全一致，用户不需要学第二套。
+ */
+export async function connectWs() {
+  const s = current();
+  if (s.sending || s.discovering || !host.available) return false;
+
+  const resolved = resolveWsTemplates(s.ws, s.variables);
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return false;
+  }
+  const ws = resolved.ws;
+  const url = String(ws.url || "").trim();
+  if (!url) {
+    showToast(t("needWsUrl"), "warn");
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+      showToast(t("wsUrlScheme"), "error");
+      return false;
+    }
+  } catch {
+    showToast(t("wsUrlInvalid"), "error");
+    return false;
+  }
+
+  // 旧会话必须显式关闭，否则 sidecar 里会留着一条没人用的连接。
+  const previous = current().stream;
+  if (previous.id) await closeStreamOnBackend("ws", previous.id);
+
+  streamGen += 1;
+  const gen = streamGen;
+
+  const headers = enabledEntries(ws.headers);
+  const subprotocols = normalizeSubprotocols(ws.subprotocols);
+  const timeoutMs = clampNumber(ws.timeoutMs, WS_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX);
+  const payload = toSnapshot(current());
+
+  update((st) => ({
+    ...st,
+    stream: {
+      ...createStreamState(),
+      kind: "ws",
+      state: "connecting",
+      startedAt: Date.now(),
+      timeline: st.stream.timeline.length
+        ? [...st.stream.timeline, { type: "note", at: 0, text: t("streamNewSession") }]
+        : st.stream.timeline,
+    },
+  }));
+
+  const run = beginRun("ws", "send");
+  const started = performance.now();
+  try {
+    const data = await host.invoke(
+      "ws/open",
+      {
+        url,
+        headers,
+        subprotocols,
+        timeoutMs,
+        skipTlsVerify: Boolean(ws.skipTlsVerify),
+        idleTimeoutMs: STREAM_IDLE_DEFAULT,
+        maxDurationMs: STREAM_DURATION_DEFAULT,
+        requestId: run.id,
+      },
+      { timeoutMs: Math.min(118000, timeoutMs + 5000) },
+    );
+    const id = String(data?.streamId || "");
+    if (gen !== streamGen) {
+      // 握手成功但用户已经切走：这条连接没人认领，必须自己关掉。
+      void closeStreamOnBackend("ws", id);
+      return false;
+    }
+    if (!id) throw new Error(t("wsOpenFailed"));
+
+    finishRun(run, {
+      protocol: "ws",
+      kind: "done",
+      data,
+      elapsedMs: Math.round(performance.now() - started),
+    });
+    update((st) => ({
+      ...st,
+      stream: { ...st.stream, id, kind: "ws", state: "open", handshake: data, error: null },
+    }));
+    void receiveWsLoop(gen, id);
+    return true;
+  } catch (error) {
+    const message = errorMessage(error, t("wsOpenFailed"));
+    if (gen === streamGen) {
+      finishRun(run, {
+        protocol: "ws",
+        kind: "error",
+        error: message,
+        errorKind: describeErrorKind(error),
+        // 握手失败的 details（status / headers / bodyPreview）要带到界面，
+        // 否则用户只知道"被拒绝了"，不知道被谁、以什么理由拒绝。
+        errorDetails: error?.data && typeof error.data === "object" ? error.data : null,
+        elapsedMs: Math.round(performance.now() - started),
+      });
+    }
+    // 握手失败或被新的上下文接管：kind 留在空串，让响应面板显示错误详情
+    // 而不是一条空时间线；本地状态只在本轮仍然有效时写。
+    if (gen !== streamGen) return false;
+    update((st) => ({ ...st, stream: { ...st.stream, kind: "", state: "error", error: message } }));
+    showToast(message, "error");
+    return false;
+  } finally {
+    // 无论成功、失败还是握手期间切走，都要收尾这次 run：否则界面会一直停在
+    // "连接中"，终止按钮也失去目标（beginRun 已经把 sending 置为 true）。
+    if (isCurrentRun(run)) {
+      finishRun(run, {
+        protocol: "ws",
+        kind: "error",
+        errorKind: "canceled",
+        error: t("requestCanceled"),
+      });
+    }
+    await addHistory(payload);
+    scheduleDraftPersist();
+  }
+}
+
+/** 发一条文本消息；只写入，不等回复。 */
+export async function sendWsMessage() {
+  const s = current();
+  const stream = s.stream;
+  if (!host.available || stream.state !== "open" || stream.busy) return false;
+
+  const authored = String(s.ws.messageText ?? "");
+  if (!authored.trim()) {
+    showToast(t("wsEmptyMessage"), "warn");
+    return false;
+  }
+  const resolved = resolveWsTemplates(s.ws, s.variables);
+  if (resolved.missing.length) {
+    showMissingVariables(resolved.missing);
+    return false;
+  }
+  const text = String(resolved.ws.messageText ?? "");
+  if (byteLength(text) > WS_MESSAGE_LIMIT) {
+    showToast(t("wsMessageTooLarge", { limit: formatBytes(WS_MESSAGE_LIMIT) }), "error");
+    return false;
+  }
+
+  const gen = streamGen;
+  const id = stream.id;
+  patchStream({ busy: "send" });
+
+  // 本地先回显：等 sidecar 回显才显示会有肉眼可见的延迟。序号先用 0 占位，
+  // RPC 返回后用 outSeq 补上，两边顺序由此对齐。
+  const entry = {
+    type: "out",
+    seq: 0,
+    at: relativeAt(stream.startedAt),
+    kind: "text",
+    bytes: byteLength(text),
+    text: authored,
+    pending: true,
+  };
+  pushTimeline([entry]);
+
+  try {
+    const data = await host.invoke("ws/send", { streamId: id, kind: "text", text }, { timeoutMs: 15000 });
+    if (gen !== streamGen) return false;
+    const outSeq = Number(data?.outSeq) || 0;
+    update((st) => ({
+      ...st,
+      stream: {
+        ...st.stream,
+        busy: null,
+        outSeq,
+        timeline: st.stream.timeline.map((item) => (item === entry ? { ...item, seq: outSeq, pending: false } : item)),
+      },
+    }));
+    return true;
+  } catch (error) {
+    if (gen !== streamGen) return false;
+    const message = errorMessage(error, t("wsSendFailed"));
+    // 发送失败通常意味着连接已经不可用；这里只回滚本地回显，
+    // 终态由接收循环按真实原因（读错误/对端关闭）给出。
+    update((st) => ({
+      ...st,
+      stream: { ...st.stream, busy: null, timeline: st.stream.timeline.filter((item) => item !== entry) },
+    }));
+    pushTimeline([timelineEntry("error", { text: message })]);
+    showToast(message, "error");
+    return false;
+  }
+}
+
+/** 终止 WebSocket 会话：发关闭帧、等对端回声、回收。 */
+export async function closeWs() {
+  const stream = current().stream;
+  if (!stream.id) return false;
+
+  streamGen += 1;
+  const id = stream.id;
+  patchStream({ busy: "close", state: "closing", receiving: false });
+  await closeStreamOnBackend("ws", id);
+
+  update((st) => {
+    const close = st.stream.close || { code: 1000, reason: "", clean: true };
+    return {
+      ...st,
+      stream: {
+        ...st.stream,
+        id: "",
+        busy: null,
+        receiving: false,
+        state: "ended",
+        reason: "closed",
+        close,
+        timeline: [
+          ...st.stream.timeline,
+          {
+            type: "status",
+            at: relativeAt(st.stream.startedAt),
+            ok: true,
+            reason: "closed",
+            close,
+            limitMs: 0,
+            message: "",
+          },
+        ],
+      },
+    };
+  });
+  return true;
+}
+
 /**
  * 页面即将销毁时的最佳努力清理。
  *
@@ -3470,7 +3866,7 @@ function flushStreamOnUnload() {
   const stream = current().stream;
   const id = stream.id;
   if (!id || !host.available) return;
-  const method = STREAM_CLOSE_METHODS[stream.kind === "sse" ? "sse" : "grpc"];
+  const method = streamCloseMethod(stream.kind);
   try {
     // 不 await：页面正在销毁，拿不到结果，也没有需要恢复的状态。
     void host.invoke(method, { streamId: id }, { timeoutMs: 2000 });

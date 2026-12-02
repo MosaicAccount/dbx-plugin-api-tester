@@ -16,6 +16,7 @@
     buildCollectionExport,
     cancelImportPreview,
     clearHistory,
+    connectWs,
     createFolder,
     deleteFolder,
     deleteSaved,
@@ -38,6 +39,7 @@
     saveCurrent,
     savedQuery,
     sendHttp,
+    sendWsMessage,
     setActiveEnvironment,
     setHistoryRatio,
     setProtocol,
@@ -52,6 +54,7 @@
   } from "./lib/store.js";
   import {
     COLLECTION_FILE_LIMIT,
+    PROTOCOLS,
     SAVE_AS_SHORTCUT,
     SAVE_SHORTCUT,
     collectFolders,
@@ -65,6 +68,7 @@
     protocolTone,
     resolveGrpcTemplates,
     resolveHttpTemplates,
+    resolveWsTemplates,
     shouldShowMethod,
     suggestName,
     toSnapshot,
@@ -75,6 +79,8 @@
   import HttpPanel from "./components/HttpPanel.svelte";
   import GrpcRequestHead from "./components/GrpcRequestHead.svelte";
   import GrpcPanel from "./components/GrpcPanel.svelte";
+  import WsRequestHead from "./components/WsRequestHead.svelte";
+  import WsPanel from "./components/WsPanel.svelte";
   import ResponsePanel from "./components/ResponsePanel.svelte";
   import VariablesDialog from "./components/VariablesDialog.svelte";
   import ImportDialog from "./components/ImportDialog.svelte";
@@ -142,7 +148,9 @@
     const resolved =
       s.protocol === "grpc"
         ? resolveGrpcTemplates(s.grpc, s.variables)
-        : resolveHttpTemplates(s.http, s.variables);
+        : s.protocol === "ws"
+          ? resolveWsTemplates(s.ws, s.variables)
+          : resolveHttpTemplates(s.http, s.variables);
     return resolved.missing;
   });
 
@@ -695,7 +703,11 @@
     if (key === "enter") {
       event.preventDefault();
       if ($appState.protocol === "http") void sendHttp();
-      else void invokeGrpc();
+      else if ($appState.protocol === "ws") {
+        // 未连接时直接连接：与 HTTP「没发出去就发」的心智保持一致。
+        if ($appState.stream.state === "open") void sendWsMessage();
+        else if ($appState.stream.state !== "connecting" && $appState.stream.state !== "closing") void connectWs();
+      } else void invokeGrpc();
     }
   }
 </script>
@@ -880,7 +892,7 @@
     <main class="main">
       <header class="topbar">
         <div class="segmented" role="tablist">
-          {#each ["http", "grpc"] as protocol (protocol)}
+          {#each PROTOCOLS as protocol (protocol)}
             <button
               class="seg-btn"
               class:is-active={$appState.protocol === protocol}
@@ -931,7 +943,7 @@
 
       <!-- 接口信息（方法 / URL / 目标 / 描述来源）占满整行，下面才是编辑器和响应栏的分栏。 -->
       <div class="request-head">
-        {#if $appState.protocol !== "grpc"}
+        {#if $appState.protocol === "http"}
           <HttpRequestBar
             {t}
             http={$appState.http}
@@ -941,6 +953,8 @@
             download={$appState.download}
             oncustommethod={askCustomMethod}
           />
+        {:else if $appState.protocol === "ws"}
+          <WsRequestHead {t} ws={$appState.ws} stream={$appState.stream} />
         {:else}
           <GrpcRequestHead
             {t}
@@ -956,12 +970,19 @@
 
       <div class="workspace" class:is-resizing={resizingSplit} bind:this={workspace} style:--split={$layoutStore.split}>
         <section class="editor">
-          {#if $appState.protocol !== "grpc"}
+          {#if $appState.protocol === "http"}
             <HttpPanel
               {t}
               http={$appState.http}
               defaultTimeout={$appState.settings.httpTimeoutMs}
               bodyIssue={$appState.bodyIssue}
+            />
+          {:else if $appState.protocol === "ws"}
+            <WsPanel
+              {t}
+              ws={$appState.ws}
+              stream={$appState.stream}
+              defaultTimeout={$appState.settings.httpTimeoutMs}
             />
           {:else}
             <GrpcPanel

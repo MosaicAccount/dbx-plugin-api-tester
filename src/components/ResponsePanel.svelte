@@ -31,7 +31,7 @@
   } = $props();
 
   /**
-   * 流式会话（gRPC 交互式流 / SSE）右栏显示时间线：
+   * 流式会话（gRPC 交互式流 / SSE / WS）右栏显示时间线：
    * 发出与收到按到达顺序排列，服务端的回复不挂在某条消息下面。
    */
   const timeline = $derived(Array.isArray(stream?.timeline) ? stream.timeline : []);
@@ -47,9 +47,20 @@
   // 还没有响应时用当前请求协议判断，gRPC 下也能显示「响应元数据」。
   const activeProtocol = $derived(response?.protocol || protocol);
   const headersTabLabel = $derived(activeProtocol === "grpc" ? t("responseMetadata") : t("responseHeadersTab"));
-  /** 事件流没有「响应体」页：内容就是上面的时间线，默认停在响应头。 */
-  const streamingResponse = $derived(Boolean(response?.data?.stream?.streamId) || stream?.kind === "sse");
-  const activeTab = $derived(streamingResponse && responseTab === "body" ? "headers" : responseTab);
+  /** 事件流 / WebSocket 没有「响应体」页：内容就是时间线，默认停在时间线。 */
+  const streamingResponse = $derived(
+    Boolean(response?.data?.stream?.streamId) || stream?.kind === "sse" || stream?.kind === "ws",
+  );
+  /**
+   * 时间线是「消息」页，和「响应头」并列，而不是永远压在响应区最上面。
+   *
+   * 之前时间线无条件渲染，导致 WS/SSE/gRPC 流会话期间「响应头」标签点了没反应
+   * （标签高亮切了，内容还是时间线）——握手响应头、gRPC metadata 都看不到。
+   * 现在两者是平级标签，默认停在消息页。
+   */
+  const activeTab = $derived(responseTab);
+  /** 消息页的标签文案：流式会话叫「消息」，一元响应叫「响应体」。 */
+  const bodyTabLabel = $derived(showTimeline ? t("messages") : t("responseBody"));
 
   const hint = $derived.by(() => {
     if (response?.kind !== "error") return "";
@@ -131,6 +142,26 @@
     return badges;
   });
 
+  /**
+   * WebSocket 握手结果只放状态码。
+   *
+   * 协商到的子协议与扩展不再做成胶囊：它们本身就是响应头
+   * （Sec-WebSocket-Protocol / Sec-WebSocket-Extensions），「响应头」页里
+   * 已经逐条列出原文。同一屏出现三遍（胶囊、表头行、说明句）只会让人怀疑
+   * 哪一个是准的；要看原始报文就去响应头页。
+   */
+  const wsBadges = $derived.by(() => {
+    const data = response?.data;
+    if (response?.protocol !== "ws" || !data) return [];
+    return [{ text: `${data.status} ${data.statusText || ""}`.trim(), tone: "ok" }];
+  });
+
+  const wsMeta = $derived.by(() => {
+    const data = response?.data;
+    if (response?.protocol !== "ws" || !data) return [];
+    return Number.isFinite(data.elapsedMs) ? [`${data.elapsedMs} ms`] : [];
+  });
+
   const grpcMeta = $derived.by(() => {
     const data = response?.data;
     if (response?.protocol !== "grpc" || !data) return [];
@@ -199,7 +230,9 @@
         httpBadges.length > 0 ||
         httpMeta.length > 0 ||
         grpcBadges.length > 0 ||
-        grpcMeta.length > 0),
+        grpcMeta.length > 0 ||
+        wsBadges.length > 0 ||
+        wsMeta.length > 0),
   );
 
   /** 没有正文可复制时禁用按钮，比点一下再弹「没有可复制的内容」更直接。 */
@@ -257,22 +290,29 @@
             <span class="pill pill--{badge.tone}">{badge.text}</span>
           {/each}
           {#each grpcMeta as item (item)}<span class="meta">{item}</span>{/each}
+        {:else if response?.protocol === "ws"}
+          {#each wsBadges as badge (badge.text)}
+            <span class="pill pill--{badge.tone}" title={badge.title}>{badge.text}</span>
+          {/each}
+          {#each wsMeta as item (item)}<span class="meta">{item}</span>{/each}
         {/if}
       </span>
     </div>
   {/if}
 
   <div class="tabs tabs--response">
-    {#if !streamingResponse}
+    <!-- 消息页与响应头页平级：流式会话下两者都要能点开。 -->
+    {#if showTimeline || !streamingResponse}
       <button class="tab" class:is-active={activeTab === "body"} type="button" onclick={() => setResponseTab("body")}>
-        {t("responseBody")}
+        {bodyTabLabel}
       </button>
     {/if}
     <button class="tab" class:is-active={activeTab === "headers"} type="button" onclick={() => setResponseTab("headers")}>
       {headersTabLabel}
     </button>
-    {#if activeProtocol !== "grpc"}
-      <!-- 顺序即阅读顺序：先看响应，再看响应头，最后才核对到底发了什么。 -->
+    {#if activeProtocol !== "grpc" && activeProtocol !== "ws"}
+      <!-- 顺序即阅读顺序：先看响应，再看响应头，最后才核对到底发了什么。
+           WS 没有独立的「实际请求」页：握手请求头就在左侧编辑器里，不重复展示。 -->
       <button class="tab" class:is-active={activeTab === "request"} type="button" onclick={() => setResponseTab("request")}>
         {t("sentRequestTab")}
       </button>
@@ -365,14 +405,16 @@
       </div>
     {/if}
 
-    {#if showTimeline}
+    {#if showTimeline && activeTab === "body"}
       <StreamTimeline {t} {stream} />
-    {:else if !response}
+    {:else if !response && !showTimeline}
+      <!-- 只有"既没有响应、也没有会话"才是真空态。流式会话在非消息页时
+           要继续往下走，否则「响应头 / 响应元数据」永远显示"还没有响应"。 -->
       <div class="response-empty">
         <strong>{t("emptyResponse")}</strong>
         <span>{t("emptyResponseHint")}</span>
       </div>
-    {:else if response.kind === "loading"}
+    {:else if response?.kind === "loading"}
       <div class="response-loading">
         <span class="spinner"></span>
         <span>{canceling ? t("stopping") : t("loading")}</span>
@@ -387,7 +429,7 @@
           {canceling ? t("stopping") : t("stop")}
         </button>
       </div>
-    {:else if response.kind === "error"}
+    {:else if response?.kind === "error"}
       <div class="response-error">
         <div class="response-error-title">
           {response.errorKind === "canceled" ? t("requestCanceled") : failureLabel}
@@ -396,11 +438,27 @@
           <pre class="response-error-code">{response.error}</pre>
         {/if}
         {#if hint}<div class="hint">{hint}</div>{/if}
+        {#if response.errorDetails?.status}
+          <!-- 握手失败时服务端回了什么，比"被拒绝"这句话有用得多：
+               401/403 的正文往往直接写着原因，响应头能看到代理与鉴权线索。 -->
+          <div class="section-title">{t("wsHandshakeResponse")}</div>
+          <div class="request-target">
+            <span class="method-chip">{response.errorDetails.status}</span>
+            <span class="request-target-url">{response.errorDetails.url || ""}</span>
+          </div>
+          {@render headerTable(response.errorDetails.headers)}
+          {#if response.errorDetails.bodyPreview}
+            <div class="section-title">{t("wsHandshakeBody")}</div>
+            <pre class="code-block">{response.errorDetails.bodyPreview}</pre>
+          {/if}
+        {/if}
       </div>
-    {:else if response.protocol === "http"}
+    {:else if response?.protocol === "http"}
       {@render httpResult(response.data, body)}
+    {:else if response?.protocol === "ws"}
+      {@render wsResult(response.data)}
     {:else}
-      {@render grpcResult(response.data)}
+      {@render grpcResult(response?.data)}
     {/if}
   </div>
 </section>
@@ -466,6 +524,18 @@
         </ul>
       {/if}
     {/if}
+  {/if}
+{/snippet}
+
+{#snippet wsResult(data)}
+  {#if !data}
+    <div class="side-empty">{t("emptyBody")}</div>
+  {:else if responseTab === "headers"}
+    <!-- 握手响应头：Sec-WebSocket-Accept / Sec-WebSocket-Protocol 的原文都在这里。 -->
+    <div class="section-title">{t("responseHeaders")}</div>
+    {@render headerTable(data.headers)}
+  {:else}
+    <div class="side-empty">{t("wsNoBodyTab")}</div>
   {/if}
 {/snippet}
 
@@ -577,13 +647,18 @@
 {/snippet}
 
 {#snippet grpcResult(data)}
-  {#if !data}
-    <div class="side-empty">{t("emptyBody")}</div>
-  {:else if responseTab === "headers"}
+  {#if responseTab === "headers"}
+    <!--
+      流式会话的 header/trailer 由 wait 在终态返回，存在 stream 里；
+      一元调用则挂在 response.data 上。两者都要能显示，否则流式调用
+      的「响应元数据」页永远是空的。
+    -->
     <div class="section-title">{t("metadata")}</div>
-    {@render headerTable(data.metadata)}
+    {@render headerTable(stream?.metadata?.length ? stream.metadata : data?.metadata)}
     <div class="section-title">{t("trailers")}</div>
-    {@render headerTable(data.trailers)}
+    {@render headerTable(stream?.trailers?.length ? stream.trailers : data?.trailers)}
+  {:else if !data}
+    <div class="side-empty">{t("emptyBody")}</div>
   {:else}
     {@const status = data.status || { name: data.ok ? "OK" : "ERROR", code: data.ok ? 0 : -1 }}
     {#if data.canceled}
