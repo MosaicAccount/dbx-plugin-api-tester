@@ -360,6 +360,23 @@ export function shouldAppendRowOnEnter(event, index, length) {
   return index === length - 1;
 }
 
+/**
+ * WS 地址栏按 Enter 时该做什么。
+ *
+ * 地址栏是 WS 的唯一入口，回车是"连到这个地址"的自然表达：已连接时改完地址再回车，
+ * 预期是连到新地址，而不是把当前连接断掉（断开有独立按钮）。所以已连接时返回
+ * `reconnect`，由调用方先关后连；连接中 / 正在关闭时什么都不做，避免重复提交。
+ *
+ * @param {{ state?: string } | null | undefined} stream
+ * @returns {"connect" | "reconnect" | "none"}
+ */
+export function wsEnterAction(stream) {
+  const state = stream?.state || "idle";
+  if (state === "connecting" || state === "closing") return "none";
+  if (state === "open" || state === "halfClosed") return "reconnect";
+  return "connect";
+}
+
 // ---------------------------------------------------------------------------
 // 变量与环境
 // ---------------------------------------------------------------------------

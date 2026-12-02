@@ -3879,6 +3879,18 @@ export async function closeWs() {
 }
 
 /**
+ * 重连 WS：先关掉当前连接再连到地址栏里的新地址。
+ *
+ * 地址栏回车走这里而不是 `closeWs()`：已连接时用户改完地址按回车，预期是连到新地址，
+ * 断开有独立按钮。`closeWs` 会等对端 echo（后端最多 3 秒），所以必须 await 之后再连，
+ * 否则两条连接会同时占着并发名额。
+ */
+export async function reconnectWs() {
+  if (current().stream.id) await closeWs();
+  return connectWs();
+}
+
+/**
  * 页面即将销毁时的最佳努力清理。
  *
  * 关闭标签页 / 刷新时，前端没有可靠的卸载回调：页面一销毁，后续调用就发不出去。

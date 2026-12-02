@@ -25,6 +25,7 @@ import {
   toSnapshot,
   WS_MESSAGE_LIMIT,
   WS_SUBPROTOCOL_LIMIT,
+  wsEnterAction,
 } from "../src/lib/model.js";
 import { createStreamState, wsEndKey, wsEndText } from "../src/lib/stream.js";
 
@@ -199,4 +200,18 @@ test("protocol 错误分类有对应提示文案键", () => {
 
 test("单条消息上限导出给界面做提前校验", () => {
   assert.equal(WS_MESSAGE_LIMIT, 1024 * 1024);
+});
+
+test("WS 地址栏回车：已连接时是重连，连接中/关闭中不响应", () => {
+  // 已连接时改完地址按回车，预期是连到新地址；断开有独立按钮。
+  assert.equal(wsEnterAction({ state: "open" }), "reconnect");
+  assert.equal(wsEnterAction({ state: "halfClosed" }), "reconnect");
+  // 空闲 / 已结束都是新建连接。
+  assert.equal(wsEnterAction({ state: "idle" }), "connect");
+  assert.equal(wsEnterAction({ state: "ended" }), "connect");
+  assert.equal(wsEnterAction({ state: "error" }), "connect");
+  assert.equal(wsEnterAction(null), "connect");
+  // 连接中 / 正在关闭时按回车什么都不做，避免重复提交。
+  assert.equal(wsEnterAction({ state: "connecting" }), "none");
+  assert.equal(wsEnterAction({ state: "closing" }), "none");
 });

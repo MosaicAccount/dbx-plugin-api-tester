@@ -11,8 +11,8 @@
    */
   import Icon from "./Icon.svelte";
   import TemplateInput from "./TemplateInput.svelte";
-  import { isComposingEnter } from "../lib/model.js";
-  import { cancelCurrentRequest, closeWs, connectWs, patchWs, state as appState } from "../lib/store.js";
+  import { isComposingEnter, wsEnterAction } from "../lib/model.js";
+  import { cancelCurrentRequest, closeWs, connectWs, patchWs, reconnectWs, state as appState } from "../lib/store.js";
 
   let { t, ws, stream = null } = $props();
 
@@ -34,8 +34,10 @@
       // 输入法确认上屏的 Enter 只该结束候选词，不能顺手把连接建起来。
       if (event.key !== "Enter" || isComposingEnter(event)) return;
       event.preventDefault();
-      if (connecting || closing) return;
-      if (open) void closeWs();
+      // 已连接时回车是"连到新地址"：先关后连，断开留给按钮。
+      const action = wsEnterAction(stream);
+      if (action === "none") return;
+      if (action === "reconnect") void reconnectWs();
       else void connectWs();
     }}
   />
