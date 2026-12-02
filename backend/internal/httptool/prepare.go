@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -88,6 +89,15 @@ func prepare(ctx context.Context, params SendParams, uploads UploadResolver, opt
 	if options.stream {
 		// 只等响应头：正文是持续的，不能设总超时。
 		transport.ResponseHeaderTimeout = plan.timeout
+		// ResponseHeaderTimeout 的语义是"写完请求之后"，连接与 TLS 握手不在它的
+		// 覆盖范围内。不显式约束的话，连接阶段只能靠克隆自 DefaultTransport 的
+		// 30s 拨号超时兜底，而前端对该 RPC 的超时是 timeoutMs + 5s——黑洞端口或
+		// 慢 DNS 下用户看到的是桥超时，而不是 kind=timeout。
+		//
+		// 这里把拨号与 TLS 握手都收敛到同一个 timeout，让语义与 Go 版本无关。
+		dialer := &net.Dialer{Timeout: plan.timeout, KeepAlive: 30 * time.Second}
+		transport.DialContext = dialer.DialContext
+		transport.TLSHandshakeTimeout = plan.timeout
 	}
 	plan.transport = transport
 

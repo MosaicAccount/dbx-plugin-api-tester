@@ -216,3 +216,50 @@ func TestSendStillAppliesWholeRequestTimeout(t *testing.T) {
 		t.Fatalf("expected timeout kind, got %q (%s)", failure.Kind, failure.Message)
 	}
 }
+
+// 连接阶段也必须受 TimeoutMs 约束（P3-4）。
+//
+// ResponseHeaderTimeout 的语义是"写完请求之后"，连接与 TLS 握手不在它的覆盖范围
+// 内。不显式设置 DialContext 超时的话，连接阶段只能靠克隆自 DefaultTransport 的
+// 30s 拨号超时兜底，而前端对该 RPC 的超时是 timeoutMs + 5s——黑洞端口下用户看到
+// 的是桥超时，而不是 kind=timeout。
+//
+// 这里检查流式 transport 的配置：黑洞地址在带代理的机器上会被立刻拒绝或走代理，
+// 端到端计时不稳定，而配置缺失才是根因。
+func TestStreamTransportBoundsDialAndTLS(t *testing.T) {
+	plan, failure := prepare(context.Background(), SendParams{
+		URL:       "http://127.0.0.1:1/events",
+		TimeoutMs: 500,
+	}, nil, prepareOptions{stream: true})
+	if failure != nil {
+		t.Fatalf("prepare failed: %s", failure.Message)
+	}
+	defer plan.cleanup()
+
+	transport := plan.transport
+	if transport.DialContext == nil {
+		t.Fatal("streaming transport must bound the dial phase")
+	}
+	if transport.TLSHandshakeTimeout != plan.timeout {
+		t.Fatalf("TLSHandshakeTimeout = %v, want %v", transport.TLSHandshakeTimeout, plan.timeout)
+	}
+	if transport.ResponseHeaderTimeout != plan.timeout {
+		t.Fatalf("ResponseHeaderTimeout = %v, want %v", transport.ResponseHeaderTimeout, plan.timeout)
+	}
+}
+
+// 一次性请求不受影响：client.Timeout 仍然覆盖到响应体读完。
+func TestNonStreamTransportKeepsClientTimeout(t *testing.T) {
+	plan, failure := prepare(context.Background(), SendParams{
+		URL:       "http://127.0.0.1:1/",
+		TimeoutMs: 500,
+	}, nil, prepareOptions{})
+	if failure != nil {
+		t.Fatalf("prepare failed: %s", failure.Message)
+	}
+	defer plan.cleanup()
+
+	if plan.client.Timeout != plan.timeout {
+		t.Fatalf("client.Timeout = %v, want %v", plan.client.Timeout, plan.timeout)
+	}
+}
