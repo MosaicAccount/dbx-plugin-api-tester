@@ -1475,6 +1475,39 @@ export function headerValue(headers, name) {
   return "";
 }
 
+/**
+ * 这次请求是否"期望事件流"。
+ *
+ * SSE 不是独立协议：`http/send` 拿到响应头后按 Content-Type 自动识别。所以"用户
+ * 想调 SSE"只能从请求侧推断——Accept 头声明了 text/event-stream，或者 URL 看起来
+ * 是事件流端点。前者是标准做法，后者覆盖"服务端不看 Accept 也照样回事件流"的常见
+ * 情况（本仓库 examples/testserver 的 /sse/* 就是）。
+ *
+ * @param {{ headers?: Array<{ name?: string, value?: string, enabled?: boolean }>, url?: string }} http
+ */
+export function expectsEventStream(http) {
+  const accept = headerValue(
+    (http?.headers || []).filter((row) => row?.enabled !== false),
+    "accept",
+  );
+  if (/text\/event-stream/i.test(accept)) return true;
+  return /\/sse(\/|$|\?)/i.test(String(http?.url || ""));
+}
+
+/**
+ * 请求期望事件流、服务端却返回了普通响应时的提示 key；不需要提示时返回空串。
+ *
+ * 这是 Issue #9「非事件流降级提示」的落点：面板照常展示普通响应，但必须告诉用户
+ * "这不是事件流"，否则用户会以为 SSE 调试没生效。
+ *
+ * @param {{ headers?: Array<object>, url?: string }} http 实际发出的请求
+ * @param {{ stream?: { streamId?: string } } | null | undefined} data 响应
+ */
+export function eventStreamFallbackKey(http, data) {
+  if (!data || data.stream?.streamId) return "";
+  return expectsEventStream(http) ? "sseFallbackHint" : "";
+}
+
 /** Content-Disposition 是否是「附件」：只有 attachment 才表示服务器在给文件。 */
 export function isAttachmentDisposition(value) {
   return /^\s*attachment\b/i.test(String(value || ""));

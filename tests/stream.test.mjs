@@ -7,7 +7,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { applySnapshot, protocolLabel, protocolTone, toSnapshot } from "../src/lib/model.js";
+import {
+  applySnapshot,
+  eventStreamFallbackKey,
+  expectsEventStream,
+  protocolLabel,
+  protocolTone,
+  toSnapshot,
+} from "../src/lib/model.js";
 import { translate } from "../src/lib/i18n.js";
 import {
   STREAM_TIMELINE_LIMIT,
@@ -153,4 +160,39 @@ test("协议徽标只有 HTTP 与 gRPC，旧 sse 值按 HTTP 显示", () => {
   assert.equal(protocolLabel("sse"), "HTTP");
   assert.equal(protocolTone("grpc"), "grpc");
   assert.equal(protocolTone("sse"), "http");
+});
+
+// ---------------------------------------------------------------- 非事件流降级提示
+
+test("期望事件流：Accept 头或 /sse 路径都算（P2-3）", () => {
+  // 标准做法：请求侧声明 Accept。
+  assert.equal(expectsEventStream({ headers: [{ name: "Accept", value: "text/event-stream" }] }), true);
+  // 大小写与带参数都要认。
+  assert.equal(expectsEventStream({ headers: [{ name: "accept", value: "text/event-stream; charset=utf-8" }] }), true);
+  // 服务端不看 Accept 也照样回事件流的常见情况：URL 就是 /sse/*。
+  assert.equal(expectsEventStream({ url: "https://example.com/sse/events" }), true);
+  assert.equal(expectsEventStream({ url: "https://example.com/sse" }), true);
+  assert.equal(expectsEventStream({ url: "https://example.com/sse?token=1" }), true);
+  // 普通请求不该被误判。
+  assert.equal(expectsEventStream({ url: "https://example.com/api/users" }), false);
+  assert.equal(expectsEventStream({ url: "https://example.com/assets/main.js" }), false);
+  assert.equal(expectsEventStream({}), false);
+  assert.equal(expectsEventStream(null), false);
+  // 被禁用的 Accept 行不算数。
+  assert.equal(
+    expectsEventStream({ headers: [{ name: "Accept", value: "text/event-stream", enabled: false }] }),
+    false,
+  );
+});
+
+test("降级提示只在「期望事件流但没拿到」时出现", () => {
+  const sseRequest = { headers: [{ name: "Accept", value: "text/event-stream" }] };
+  // 真的拿到事件流：不提示。
+  assert.equal(eventStreamFallbackKey(sseRequest, { stream: { streamId: "sse_1" } }), "");
+  // 期望事件流却回了普通响应：提示。
+  assert.equal(eventStreamFallbackKey(sseRequest, { status: 200, bodyKind: "text" }), "sseFallbackHint");
+  // 普通请求回普通响应：不提示。
+  assert.equal(eventStreamFallbackKey({ url: "https://example.com/api" }, { status: 200 }), "");
+  // 没有响应（加载中 / 出错）不提示。
+  assert.equal(eventStreamFallbackKey(sseRequest, null), "");
 });

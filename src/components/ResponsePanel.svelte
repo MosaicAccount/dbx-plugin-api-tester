@@ -9,6 +9,7 @@
   import {
     ERROR_HINT_KEYS,
     dispositionFileName,
+    eventStreamFallbackKey,
     fileNameFromUrl,
     formatBytes,
     headerValue,
@@ -246,6 +247,20 @@
   /** 没有正文可复制时禁用按钮，比点一下再弹「没有可复制的内容」更直接。 */
   const canCopy = $derived(Boolean(responseText(response)));
 
+  /**
+   * 请求期望事件流、服务端却回了普通响应时的提示。
+   *
+   * SSE 由 http/send 按 Content-Type 自动识别，所以"用户想调 SSE"只能从请求侧
+   * 推断（见 expectsEventStream）。没有这条提示时，用户看到普通响应会以为 SSE
+   * 调试没生效。
+   */
+  const sseFallbackHint = $derived.by(() => {
+    const data = response?.data;
+    if (response?.protocol !== "http" || response?.kind !== "done" || !data) return "";
+    const key = eventStreamFallbackKey(data.request, data);
+    return key ? t(key) : "";
+  });
+
   /** gRPC 调用失败但拿到了 status 时，同样给一条排错提示。 */
   const grpcHint = $derived.by(() => {
     const data = response?.data;
@@ -464,6 +479,11 @@
         {/if}
       </div>
     {:else if response?.protocol === "http"}
+      {#if sseFallbackHint}
+        <!-- 请求声明了要事件流、服务端却回了普通响应：面板照常展示，但必须说明
+             这不是事件流，否则用户会以为 SSE 调试没生效。 -->
+        <p class="hint">{sseFallbackHint}</p>
+      {/if}
       {@render httpResult(response.data, body)}
     {:else if response?.protocol === "ws"}
       {@render wsResult(response.data)}
