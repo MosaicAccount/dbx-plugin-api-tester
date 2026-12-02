@@ -115,7 +115,12 @@ func (q *Queue[T]) Push(value T, size int) bool {
 
 // pushBlocking 是 Pause 策略的实现：写满时等读取，等不到就让调用方收尾。
 func (q *Queue[T]) pushBlocking(value T, size int) bool {
-	deadline := time.Now().Add(q.timeout)
+	// 超时只在入口取一次副本：SetPushTimeout 是给单测用的，持锁写；这里若在循环里
+	// 反复读 q.timeout 就是无锁读，-race 会报。
+	q.mu.Lock()
+	timeout := q.timeout
+	q.mu.Unlock()
+	deadline := time.Now().Add(timeout)
 	for {
 		q.mu.Lock()
 		if q.closed {

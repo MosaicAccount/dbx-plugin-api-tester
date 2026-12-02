@@ -2,7 +2,9 @@ package streamq
 
 import (
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestDrainKeepsOrderAndLimits(t *testing.T) {
@@ -90,4 +92,40 @@ func TestNotifySignalsOnPushAndClose(t *testing.T) {
 	default:
 		t.Fatal("close must signal Notify")
 	}
+}
+
+// Pause 策略下并发 push 与调整超时不能有 data race（P3-3）。
+//
+// 生产路径只读构造时写入的默认值，但 SetPushTimeout 是给单测用的；pushBlocking
+// 若在入口无锁读 q.timeout，就与持锁写的 SetPushTimeout 构成 data race。
+// 这里让写方与调超时的协程同时跑，配合 -race 覆盖该路径。
+func TestPushTimeoutConcurrentWithSet(t *testing.T) {
+	queue := NewWithPolicy[int](1, 1, Pause)
+	// 队列先塞满，让后续 push 走等待分支。
+	queue.Push(0, 1)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	start := make(chan struct{})
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 2000; i++ {
+			queue.SetPushTimeout(time.Duration(i%5+1) * time.Millisecond)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 2000; i++ {
+			// 每次 push 都会等满超时后放弃；期间 drain 一次腾出空间，覆盖成功分支。
+			queue.Push(i+1, 1)
+			queue.Drain(1, 1)
+		}
+	}()
+
+	close(start)
+	wg.Wait()
 }
