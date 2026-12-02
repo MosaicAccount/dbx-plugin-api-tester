@@ -13,7 +13,9 @@ import {
   IMPORT_TOTAL_LIMIT,
   applySnapshot,
   collectionNoticeKey,
+  exportRowShape,
   isCollectionFileName,
+  isExportable,
   safeFileName,
   stripMethodPrefix,
   tokenizeTemplate,
@@ -159,7 +161,7 @@ test("文案：新增的集合相关键在 en / zh 里都已补齐", () => {
     "exportReadFailed",
     "exportNothingSuitable",
     "exportResultNothing",
-    "exportGrpcUnsupported",
+    "exportProtocolUnsupported",
     "exportFailed",
     "exportedToast",
     "exportedWithSkips",
@@ -253,4 +255,32 @@ test("stripMethodPrefix：名称里重复的动词只去掉一致的", () => {
   assert.equal(stripMethodPrefix("GET", "GET"), "GET");
   assert.equal(stripMethodPrefix("", "GET"), "");
   assert.equal(stripMethodPrefix("文件下载", "GET"), "文件下载");
+});
+
+// ---------------------------------------------------------------- 导出可选范围
+
+test("导出只允许 HTTP：gRPC 与 WS 展示但不可勾选（P3-1）", () => {
+  // 后端 build 对 protocol !== "http" 的条目一律 skippedProtocol 跳过，
+  // 前端必须用同一条规则，否则会出现"已选 3 条、导出 2 条"。
+  assert.equal(isExportable({ protocol: "http" }), true);
+  assert.equal(isExportable({ protocol: "grpc" }), false);
+  assert.equal(isExportable({ protocol: "ws" }), false);
+  // 缺 protocol 的旧索引按 HTTP 处理，与 applySnapshot 的回退一致。
+  assert.equal(isExportable({}), true);
+
+  assert.deepEqual(exportRowShape({ protocol: "http", method: "post" }), {
+    method: "post",
+    tone: "post",
+    disabled: false,
+  });
+  // 缺 method 的 HTTP 条目仍按 GET 展示，且可勾选。
+  assert.deepEqual(exportRowShape({ protocol: "http" }), { method: "GET", tone: "get", disabled: false });
+
+  const grpc = exportRowShape({ protocol: "grpc", method: "GET" });
+  assert.equal(grpc.method, "gRPC");
+  assert.equal(grpc.disabled, true);
+
+  const ws = exportRowShape({ protocol: "ws", method: "GET" });
+  assert.equal(ws.method, "WS");
+  assert.equal(ws.disabled, true);
 });

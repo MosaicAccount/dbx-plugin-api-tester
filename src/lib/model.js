@@ -1820,6 +1820,29 @@ export function protocolTabLabel(protocol) {
 }
 
 /**
+ * 导出弹窗里一条请求的展示形态。
+ *
+ * 只有 HTTP 能写进 OpenAPI / Swagger / Postman：gRPC 没有对应的文件格式，WS 是
+ * 长连接会话、也没有可表达的请求/响应模型。两者都展示出来（让用户知道侧栏里
+ * 有这条请求），但都置为不可勾选——否则会出现"已选 3 条、导出 2 条"的困惑。
+ *
+ * @param {{ protocol?: string, method?: string }} entry
+ * @returns {{ method: string, tone: string, disabled: boolean }}
+ */
+export function exportRowShape(entry) {
+  const protocol = entry?.protocol || "http";
+  if (protocol === "grpc") return { method: "gRPC", tone: "other", disabled: true };
+  if (protocol === "ws") return { method: "WS", tone: "other", disabled: true };
+  const method = entry?.method || "GET";
+  return { method, tone: methodTone(method), disabled: false };
+}
+
+/** 这条请求能否写进导出文件；与后端 build 的 `protocol !== "http"` 跳过规则一致。 */
+export function isExportable(entry) {
+  return (entry?.protocol || "http") === "http";
+}
+
+/**
  * 请求方式标签色名。
  *
  * HTTP 按动词区分（get/post/put/patch/delete/head/options），未知动词退回 other。
