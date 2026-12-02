@@ -4,10 +4,10 @@
   "icon": "assets/plugin.svg",
   "tags": ["api", "http", "grpc", "testing"],
   "permissions": ["host.storage"],
-  "source": "https://github.com/MosaicAccount/dbx-plugin-api-tester/tree/v0.1.4",
+  "source": "https://github.com/MosaicAccount/dbx-plugin-api-tester/tree/v0.1.5",
   "homepage": "https://github.com/MosaicAccount/dbx-plugin-api-tester",
   "license": "MIT",
-  "releaseNotes": "Global variables and multiple environments arrive: {{var}} templates in HTTP URLs, query strings, headers and bodies, and in gRPC targets, metadata and messages, are expanded before sending; undefined variables are named and blocked instead of being sent literally; secret values stay masked; and environments import from Postman environment JSON or .env and export back to either format. Collections now import from OpenAPI 3.0/3.1, Swagger 2.0 (JSON or YAML) and Postman v2.1 with a preview of folders, requests and skipped items, duplicate handling that never overwrites, and limits of 2 MB and 1000 requests; the whole sidebar, a folder or a single request exports to OpenAPI 3.0 or Postman v2.1, with gRPC requests skipped and reported. HTTP failures now tell invalid input apart from redirect, network, DNS, TLS and timeout problems, gRPC certificate errors are classified as TLS instead of connection, text responses are decoded by charset (GBK/GB18030/Latin-1), and CONNECT tunnel requests no longer time out while waiting for a response body.",
+  "releaseNotes": "新增\n- 支持 WebSocket 请求：连接、发送、接收、断开，自定义握手头与子协议，消息时间线按方向、序号与大小展示。\n- 支持 SSE 事件流：按 event / id / retry / 多行 data 逐条展示，可随时终止。\n- 请求期望事件流、服务端却返回普通响应时给出说明，不再静默按 HTTP 展示。\n- 接口列表支持按名称搜索，命中结果截取上下文。\n- 流式响应时间线支持清空已显示的消息。\n- gRPC 流式会话采集并展示响应 header 与 trailer。\n\n调整\n- 导出弹窗只允许勾选 HTTP 请求，WS 与 gRPC 展示但不可选。\n- WS 地址栏回车在已连接时改为重连到新地址，断开仍由按钮承担。\n- request/cancel 对已建立的长连接按「用户主动终止」收尾。\n- 统一操作按钮图标与取消文案。\n\n修复\n- 修复切换请求或关闭工作台时长连接残留、并发名额被占满的问题。\n- 修复 gRPC 建流期间切换方法后流无人认领。\n- 修复关闭标签页时 gRPC 会话未断开。\n- 修复流式请求的拨号与 TLS 握手超时不受超时设置约束。\n- 修复并发调整推送超时时队列的数据竞争。\n- 修复初始化完成后切换语言未刷新翻译。\n- 修复输入法回车误触发命令、追加行后焦点丢失。",
   "localizations": {
     "zh-CN": {
       "name": "API 调试台",
