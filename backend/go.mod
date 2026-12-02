@@ -4,6 +4,7 @@ go 1.22
 
 require (
 	github.com/bufbuild/protocompile v0.14.1
+	github.com/gorilla/websocket v1.5.3
 	github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk v0.1.0
 	golang.org/x/net v0.34.0
 	golang.org/x/text v0.21.0

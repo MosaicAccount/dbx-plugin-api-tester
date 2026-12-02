@@ -50,6 +50,10 @@ const (
 	KindProto      Kind = "proto"
 	KindCanceled   Kind = "canceled"
 	KindInternal   Kind = "internal"
+	// KindProtocol 表示"协议层面的拒绝或违例"，与 KindProto（.proto 文件编译
+	// 失败）不是一回事：WebSocket 握手被回以非 101、帧非法、消息超限都属于它。
+	// 单独分类才能让前端提示"服务端不接受升级 / 协议错误"，而不是去查证书或网络。
+	KindProtocol Kind = "protocol"
 	// KindTooManyRedirects 表示重定向次数超过上限。
 	//
 	// 它不是网络故障：请求本身是通的，只是跳转链太长。单独分类才能让前端提示
@@ -70,6 +74,10 @@ type Error struct {
 	Code    Code
 	Kind    Kind
 	Message string
+	// Details 是随错误一起带给界面的结构化上下文（例如 WebSocket 握手失败时的
+	// status / headers / bodyPreview）。Data() 会把它合并进 error.data。
+	// 它只放界面展示需要的信息，不放凭据与完整响应体。
+	Details map[string]any
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -81,19 +89,41 @@ func (e *Error) MarshalJSON() ([]byte, error) {
 		Message string         `json:"message"`
 		Data    map[string]any `json:"data,omitempty"`
 	}
-	data := map[string]any{}
-	if e.Kind != "" {
-		data["kind"] = string(e.Kind)
-	}
-	return json.Marshal(payload{Code: e.Code, Message: e.Message, Data: data})
+	return json.Marshal(payload{Code: e.Code, Message: e.Message, Data: e.Data()})
 }
 
 // Data 返回 error.data 载荷，便于 Sidecar SDK 序列化。
+//
+// Kind 与 Details 合并输出：两者都是"前端选择提示与展示详情"的依据，
+// 分开放在两个字段里会让前端有两条读取路径。
 func (e *Error) Data() map[string]any {
-	if e.Kind == "" {
+	if e.Kind == "" && len(e.Details) == 0 {
 		return nil
 	}
-	return map[string]any{"kind": string(e.Kind)}
+	data := make(map[string]any, len(e.Details)+1)
+	for key, value := range e.Details {
+		data[key] = value
+	}
+	if e.Kind != "" {
+		data["kind"] = string(e.Kind)
+	}
+	return data
+}
+
+// WithDetails 附加结构化上下文并返回自身，便于构造错误后立刻挂详情。
+//
+// 详情只在界面展示，不参与错误分类；Kind 仍然是前端选提示的唯一依据。
+func (e *Error) WithDetails(details map[string]any) *Error {
+	if e == nil || len(details) == 0 {
+		return e
+	}
+	if e.Details == nil {
+		e.Details = make(map[string]any, len(details))
+	}
+	for key, value := range details {
+		e.Details[key] = value
+	}
+	return e
 }
 
 // Invalid 构造参数错误。

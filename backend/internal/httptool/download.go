@@ -317,7 +317,7 @@ func (m *DownloadManager) Start(params SendParams, downloadID string) (*Download
 		Status:        response.StatusCode,
 		StatusText:    statusLabel,
 		URL:           response.Request.URL.String(),
-		Headers:       headerEntries(response.Header),
+		Headers:       HeaderEntries(response.Header),
 		ContentType:   contentType,
 		ContentLength: response.ContentLength,
 		FileName:      session.fileName,

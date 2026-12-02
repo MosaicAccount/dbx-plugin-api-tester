@@ -1,11 +1,36 @@
 // Package streamq 是有界消息队列：会话的读协程写，RPC 的 wait 读。
 //
-// 抽出来的理由只有一条：gRPC 流与 SSE 对溢出的处理必须一致——条数与字节双上限、
-// 超限丢最旧、丢弃条数上屏。复制一份迟早会在"丢哪一头"上漂移，而这类漂移在
-// 调试工具里表现为"事件莫名少了几条"，最难排查。
+// 抽出来的理由只有一条：几种长连接对溢出的处理必须一致——条数与字节双上限、
+// 丢弃条数上屏。复制一份迟早会在"丢哪一头"上漂移，而这类漂移在调试工具里
+// 表现为"事件莫名少了几条"，最难排查。
+//
+// 溢出策略有两个：
+//   - DropOldest：满了丢最旧的一条（gRPC 流与 SSE）。它们的数据是"事件流"，
+//     少一条只是少看一帧。
+//   - Pause：满了让写方等 drain（WebSocket）。WS 的消息可能承载请求/响应关联，
+//     丢一帧等于把语义弄坏，宁可暂停读取 socket，等界面取走再继续。
 package streamq
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
+
+// Policy 决定队列写满时怎么处理。
+type Policy int
+
+const (
+	// DropOldest 丢最旧的一条，并累加 Dropped。
+	DropOldest Policy = iota
+	// Pause 让写方等待读取；等待超过 pushTimeout 仍满则放弃写入并返回 false。
+	Pause
+)
+
+// DefaultPushTimeout 是 Pause 策略下写方最多等待的时间。
+//
+// 取值必须明显小于常见的 ping/pong 超时（30–60 秒）：暂停期间不读 socket，
+// 控制帧也不会被处理，等太久会被对端判成死连接。
+const DefaultPushTimeout = 5 * time.Second
 
 type item[T any] struct {
 	value T
@@ -23,11 +48,22 @@ type Queue[T any] struct {
 	maxItems int
 	maxBytes int
 	closed   bool
+	policy   Policy
+	timeout  time.Duration
 	notify   chan struct{}
+	// space 在有消息被取走或队列关闭时收到一次信号，供 Pause 策略的写方醒来。
+	space chan struct{}
 }
 
 // New 构造队列。上限必须为正数：0 会让第一条消息就被丢掉，没有合理语义。
+//
+// 默认沿用 DropOldest，保持 gRPC / SSE 的既有行为。
 func New[T any](maxItems, maxBytes int) *Queue[T] {
+	return NewWithPolicy[T](maxItems, maxBytes, DropOldest)
+}
+
+// NewWithPolicy 构造带溢出策略的队列。
+func NewWithPolicy[T any](maxItems, maxBytes int, policy Policy) *Queue[T] {
 	if maxItems < 1 {
 		maxItems = 1
 	}
@@ -37,20 +73,30 @@ func New[T any](maxItems, maxBytes int) *Queue[T] {
 	return &Queue[T]{
 		maxItems: maxItems,
 		maxBytes: maxBytes,
+		policy:   policy,
+		timeout:  DefaultPushTimeout,
 		notify:   make(chan struct{}, 1),
+		space:    make(chan struct{}, 1),
 	}
 }
 
-// Push 入队；超过任一上限时丢最旧的消息并累加 Dropped。
-func (q *Queue[T]) Push(value T, size int) {
+// Push 入队。
+//
+// DropOldest 下永远成功（除非队列已关闭）；Pause 下写满时会阻塞，超过
+// 等待上限放弃并返回 false，调用方据此把会话按"接收溢出"收尾。
+func (q *Queue[T]) Push(value T, size int) bool {
 	if size < 0 {
 		size = 0
+	}
+
+	if q.policy == Pause {
+		return q.pushBlocking(value, size)
 	}
 
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		return
+		return false
 	}
 	q.items = append(q.items, item[T]{value: value, size: size})
 	q.bytes += size
@@ -64,6 +110,43 @@ func (q *Queue[T]) Push(value T, size int) {
 	q.mu.Unlock()
 
 	q.signal()
+	return true
+}
+
+// pushBlocking 是 Pause 策略的实现：写满时等读取，等不到就让调用方收尾。
+func (q *Queue[T]) pushBlocking(value T, size int) bool {
+	deadline := time.Now().Add(q.timeout)
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return false
+		}
+		// 空队列允许入队一条超限消息：否则一条比字节上限还大的消息会把
+		// 读协程永久卡在这里，而单条大小本来就在调用方的限制之内。
+		if len(q.items) < q.maxItems && (q.bytes+size <= q.maxBytes || len(q.items) == 0) {
+			q.items = append(q.items, item[T]{value: value, size: size})
+			q.bytes += size
+			q.mu.Unlock()
+			q.signal()
+			return true
+		}
+		q.mu.Unlock()
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-q.space:
+			if !timer.Stop() {
+				<-timer.C
+			}
+		case <-timer.C:
+			return false
+		}
+	}
 }
 
 // Drain 取走最多 maxItems 条、最多 maxBytes 字节；至少返回一条（单条超限时），
@@ -98,7 +181,22 @@ func (q *Queue[T]) Drain(maxItems, maxBytes int) []T {
 	}
 	q.items = q.items[count:]
 	q.bytes -= bytes
+	// 队列腾出空间后唤醒等着的写方（Pause 策略）。放在锁内信号，
+	// 保证"腾空间"与"等空间"之间不会漏掉一次唤醒。
+	q.signalSpaceLocked()
 	return out
+}
+
+// SetPushTimeout 调整 Pause 策略下写方的等待上限；非正值忽略。
+//
+// 生产路径用 DefaultPushTimeout；单测要把它缩短到毫秒级才能覆盖"溢出断开"。
+func (q *Queue[T]) SetPushTimeout(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	q.mu.Lock()
+	q.timeout = timeout
+	q.mu.Unlock()
 }
 
 // Notify 在入队或关闭时收到一次信号；调用方拿它做阻塞等待。
@@ -122,6 +220,7 @@ func (q *Queue[T]) Empty() bool {
 func (q *Queue[T]) Close() {
 	q.mu.Lock()
 	q.closed = true
+	q.signalSpaceLocked()
 	q.mu.Unlock()
 	q.signal()
 }
@@ -129,6 +228,14 @@ func (q *Queue[T]) Close() {
 func (q *Queue[T]) signal() {
 	select {
 	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+// signalSpaceLocked 唤醒一个等待空间的写方；调用方必须持有 q.mu。
+func (q *Queue[T]) signalSpaceLocked() {
+	select {
+	case q.space <- struct{}{}:
 	default:
 	}
 }

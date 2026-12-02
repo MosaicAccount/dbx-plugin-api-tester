@@ -235,7 +235,7 @@ func (p *requestPlan) finish(ctx context.Context, response *http.Response, maxBo
 		HTTPVersion:     response.Proto,
 		URL:             response.Request.URL.String(),
 		Request:         p.sent,
-		Headers:         headerEntries(response.Header),
+		Headers:         HeaderEntries(response.Header),
 		BodyKind:        bodyKind,
 		ContentType:     contentType,
 		ContentEncoding: contentEncoding,

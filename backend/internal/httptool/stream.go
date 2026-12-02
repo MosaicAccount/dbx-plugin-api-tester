@@ -99,7 +99,7 @@ func (r *StreamResponse) Collect(ctx context.Context, maxBody int) (*SendResult,
 
 // HeaderEntries 把响应头转成界面用的键值对，与 SendResult.Headers 同形。
 func (r *StreamResponse) HeaderEntries() []values.KeyValue {
-	return headerEntries(r.Header)
+	return HeaderEntries(r.Header)
 }
 
 // ClassifyTransportError 复用 HTTP 请求的错误分类。

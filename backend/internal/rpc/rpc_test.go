@@ -29,8 +29,8 @@ func TestPingReportsIdentityAndMethods(t *testing.T) {
 	if !ping.OK || ping.ID != "com.jlian.apitester" || ping.Version != "0.0.1" {
 		t.Fatalf("unexpected ping payload: %+v", ping)
 	}
-	if len(ping.Methods) != 20 {
-		t.Fatalf("expected 21 methods, got %v", ping.Methods)
+	if len(ping.Methods) != 24 {
+		t.Fatalf("expected 24 methods, got %v", ping.Methods)
 	}
 }
 
@@ -68,6 +68,10 @@ func TestMalformedParamsReturnsInvalidParams(t *testing.T) {
 		MethodGRPCStreamWait,
 		MethodGRPCStreamHalfClose,
 		MethodGRPCStreamClose,
+		MethodWSOpen,
+		MethodWSSend,
+		MethodWSWait,
+		MethodWSClose,
 	} {
 		_, err := handler.Dispatch(method, json.RawMessage(`{"timeoutMs":"not-a-number"}`))
 		if err == nil {

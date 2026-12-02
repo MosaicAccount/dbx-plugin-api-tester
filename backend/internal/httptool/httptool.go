@@ -588,6 +588,25 @@ func isWireManagedHeader(name string) bool {
 	return strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding")
 }
 
+// ValidateHeader 校验一行用户填写的头（名字 + 值）。
+//
+// 单独导出是为了让 WebSocket 握手头复用同一套规则：头名 token、头值不含控制
+// 字符这两条在两种协议上完全一样，各写一份迟早会因为改了一边而漂移。
+// 空名字按缺失处理，返回与 HTTP 路径完全一致的错误文案。
+func ValidateHeader(header values.KeyValue) *apperr.Error {
+	name := strings.TrimSpace(header.Name)
+	if name == "" {
+		return apperr.Invalid("Header name is required")
+	}
+	if !validHeaderFieldName(name) {
+		return apperr.Invalid(fmt.Sprintf("Invalid header name %q", name))
+	}
+	if !validHeaderValue(header.Value) {
+		return apperr.Invalid(fmt.Sprintf("Header %q contains an invalid value", name))
+	}
+	return nil
+}
+
 // applyUserHeaders 把用户填的请求头写到 request 上，并返回用户是否自带 User-Agent。
 //
 // 校验必须在参数边界做完：非法的头名/头值一旦留给 client.Do，只会得到传输层
@@ -596,16 +615,10 @@ func isWireManagedHeader(name string) bool {
 func applyUserHeaders(request *http.Request, headers []values.KeyValue) (bool, *apperr.Error) {
 	userAgentSet := false
 	for _, header := range headers {
+		if failure := ValidateHeader(header); failure != nil {
+			return false, failure
+		}
 		name := strings.TrimSpace(header.Name)
-		if name == "" {
-			return false, apperr.Invalid("Header name is required")
-		}
-		if !validHeaderFieldName(name) {
-			return false, apperr.Invalid(fmt.Sprintf("Invalid header name %q", name))
-		}
-		if !validHeaderValue(header.Value) {
-			return false, apperr.Invalid(fmt.Sprintf("Header %q contains an invalid value", name))
-		}
 		// Host 是唯一一个"用户可覆盖、但不在 request.Header 里"的头。
 		if strings.EqualFold(name, "Host") {
 			request.Host = header.Value
@@ -635,7 +648,8 @@ func validHeaderValue(value string) bool {
 	return true
 }
 
-func headerEntries(header http.Header) []values.KeyValue {
+// HeaderEntries 把 http.Header 摊平成界面可展示的键值行（同名多值各占一行，按名字排序）。
+func HeaderEntries(header http.Header) []values.KeyValue {
 	names := make([]string, 0, len(header))
 	for name := range header {
 		names = append(names, name)
@@ -664,7 +678,7 @@ func sentRequest(request *http.Request) *SentRequest {
 	if host == "" {
 		host = request.URL.Host
 	}
-	source := headerEntries(request.Header)
+	source := HeaderEntries(request.Header)
 	entries := make([]values.KeyValue, 0, len(source)+1)
 	for _, entry := range source {
 		if isWireManagedHeader(entry.Name) {

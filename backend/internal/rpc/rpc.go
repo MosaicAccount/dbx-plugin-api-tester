@@ -21,6 +21,7 @@ import (
 	"github.com/jlian/dbx-plugin-api-tester/internal/ssetool"
 	"github.com/jlian/dbx-plugin-api-tester/internal/uploads"
 	"github.com/jlian/dbx-plugin-api-tester/internal/values"
+	"github.com/jlian/dbx-plugin-api-tester/internal/wstool"
 )
 
 // 全部对外方法名。前端 src/lib/store.js 里 invoke 的第一个参数与之对应。
@@ -52,6 +53,13 @@ const (
 	MethodSSEStreamWait  = "sse/stream/wait"
 	MethodSSEStreamClose = "sse/stream/close"
 
+	// WebSocket 没有"发出去再看响应"的模型：连接本身就是会话，所以是独立的
+	// 四个方法（open / send / wait / close），而不是挂在 http/send 上自动识别。
+	MethodWSOpen  = "ws/open"
+	MethodWSSend  = "ws/send"
+	MethodWSWait  = "ws/wait"
+	MethodWSClose = "ws/close"
+
 	// 集合文件解析 / 生成：OpenAPI、Swagger 与 Postman 的 YAML/JSON 解析留在 Go，
 	// UI 只拿规范化后的导入计划做预览，再把用户确认的结果写进存储。
 	MethodCollectionParse = "collection/parse"
@@ -79,6 +87,10 @@ func Methods() []string {
 		MethodGRPCStreamClose,
 		MethodSSEStreamWait,
 		MethodSSEStreamClose,
+		MethodWSOpen,
+		MethodWSSend,
+		MethodWSWait,
+		MethodWSClose,
 		MethodCollectionParse,
 		MethodCollectionBuild,
 	}
@@ -147,6 +159,7 @@ type Handler struct {
 	inflight  *inflight.Registry
 	streams   *grpctool.StreamManager
 	sse       *ssetool.Manager
+	ws        *wstool.Manager
 	uploads   *uploads.Store
 	downloads *httptool.DownloadManager
 }
@@ -161,6 +174,7 @@ func New(id, version string) *Handler {
 		inflight:  inflight.New(),
 		streams:   grpctool.NewStreamManager(),
 		sse:       ssetool.NewManager(),
+		ws:        wstool.NewManager(),
 		uploads:   uploadStore,
 		downloads: httptool.NewDownloadManager(uploadStore),
 	}
@@ -173,6 +187,9 @@ func (h *Handler) Close() {
 	}
 	if h.sse != nil {
 		h.sse.CloseAll()
+	}
+	if h.ws != nil {
+		h.ws.CloseAll()
 	}
 	if h.uploads != nil {
 		h.uploads.Close()
@@ -423,6 +440,57 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 		}
 		if err := h.sse.Close(request); err != nil {
 			return nil, err
+		}
+		return struct{}{}, nil
+
+	case MethodWSOpen:
+		var request struct {
+			wstool.OpenParams
+			RequestID string `json:"requestId"`
+		}
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		ctx, release, failure := h.begin(request.RequestID)
+		if failure != nil {
+			return nil, failure
+		}
+		// 握手成功后连接不能挂在请求 context 上：handler 返回时 release 会 cancel
+		// 它，把刚建立的连接一起带走。这里把 release 的所有权交给会话。
+		adopted := false
+		defer func() {
+			if !adopted {
+				release()
+			}
+		}()
+		result, failure := h.ws.Open(ctx, request.OpenParams, release)
+		if failure != nil {
+			return nil, failure
+		}
+		adopted = true
+		return result, nil
+
+	case MethodWSSend:
+		var request wstool.SendParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		return h.ws.Send(request)
+
+	case MethodWSWait:
+		var request wstool.WaitParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		return h.ws.Wait(request)
+
+	case MethodWSClose:
+		var request wstool.CloseParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		if failure := h.ws.Close(request); failure != nil {
+			return nil, failure
 		}
 		return struct{}{}, nil
 
