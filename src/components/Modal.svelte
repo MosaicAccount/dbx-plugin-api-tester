@@ -10,8 +10,9 @@
    * 校验函数返回错误文案时留在框内提示，不关闭。
    */
   import { untrack } from "svelte";
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
-  import { NEW_FOLDER, normalizeFolder } from "../lib/model.js";
+  import { NEW_FOLDER, isComposingEnter, normalizeFolder } from "../lib/model.js";
 
   let {
     t,
@@ -26,6 +27,7 @@
     folderValue = "",
     folders = [],
     confirmLabel = "",
+    confirmIcon = "check",
     danger = false,
     validate = null,
     onresolve,
@@ -92,7 +94,7 @@
       cancel();
       return;
     }
-    if (event.key !== "Enter") return;
+    if (event.key !== "Enter" || isComposingEnter(event)) return;
     // textarea 里的 Enter 要换行，不能触发确认。
     if (event.target.tagName === "TEXTAREA") return;
     event.preventDefault();
@@ -176,13 +178,17 @@
     {/if}
 
     <div class="modal-actions">
-      <button class="btn btn-ghost" type="button" onclick={cancel}>{t("cancel")}</button>
+      <button class="btn btn-ghost" type="button" onclick={cancel}>
+        <Icon name="cancel" />
+        {t("cancel")}
+      </button>
       <button
         class="btn {danger ? 'btn-danger' : 'btn-primary'}"
         type="button"
         onclick={confirm}
         bind:this={confirmEl}
       >
+        <Icon name={confirmIcon} />
         {confirmLabel || t("confirm")}
       </button>
     </div>

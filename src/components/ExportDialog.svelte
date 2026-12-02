@@ -9,12 +9,13 @@
    * 即可任意组合，目录行是三次态，勾目录等于勾它下面所有接口（含子目录）。
    */
   import { untrack } from "svelte";
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
   import {
     collectionNoticeKey,
-    entryMethod,
+    exportRowShape,
     folderAncestors,
-    methodTone,
+    isExportable,
     normalizeFolder,
     stripMethodPrefix,
   } from "../lib/model.js";
@@ -37,7 +38,7 @@
    * 树的扁平行：目录行负责分组，接口行是可选叶子。
    *
    * @typedef {{ kind: "folder", key: string, path: string, name: string, depth: number, ids: string[] }} FolderRow
-   * @typedef {{ kind: "request", key: string, id: string, name: string, method: string, grpc: boolean, tone: string, disabled: boolean, depth: number }} RequestRow
+   * @typedef {{ kind: "request", key: string, id: string, name: string, method: string, tone: string, disabled: boolean, depth: number }} RequestRow
    */
   let dialog = $state(null);
   let target = $state("openapi3");
@@ -83,8 +84,13 @@
     ...environments.map((env) => ({ value: env.id, label: env.name })),
   ]);
 
-  /** 能写进文档的请求：gRPC 没有对应的文件格式，展示出来但不参与勾选。 */
-  const exportable = $derived(savedIndex.filter((entry) => entry.protocol !== "grpc"));
+  /**
+   * 能写进文档的请求：只有 HTTP。
+   *
+   * gRPC 没有对应的文件格式，WS 是长连接会话、没有可表达的请求/响应模型。两者都
+   * 展示出来但不参与勾选，与后端 build 的 `protocol !== "http"` 跳过规则保持一致。
+   */
+  const exportable = $derived(savedIndex.filter(isExportable));
 
   /** 目录 → 该目录（含子目录）下的所有接口 id。 */
   const folderIds = $derived.by(() => {
@@ -133,16 +139,15 @@
 
   /** @returns {RequestRow} */
   function requestRow(entry, depth) {
-    const method = entry.protocol === "grpc" ? "gRPC" : entry.method || "GET";
+    const shape = exportRowShape(entry);
     return {
       kind: "request",
       key: `r:${entry.id}`,
       id: entry.id,
-      name: stripMethodPrefix(entry.name || t("untitled"), method),
-      method,
-      grpc: entry.protocol === "grpc",
-      tone: methodTone(entryMethod(entry)),
-      disabled: entry.protocol === "grpc",
+      name: stripMethodPrefix(entry.name || t("untitled"), shape.method),
+      method: shape.method,
+      tone: shape.tone,
+      disabled: shape.disabled,
       depth,
     };
   }
@@ -340,7 +345,7 @@
       {#if !hasAny}
         <p class="modal-error">{t("exportEmpty")}</p>
       {:else if !total}
-        <p class="modal-error">{t("exportGrpcUnsupported")}</p>
+        <p class="modal-error">{t("exportProtocolUnsupported")}</p>
       {:else}
         <div class="export-tree" role="tree" aria-label={t("exportSelectRequests")} aria-multiselectable="true">
           {#each rows as row (row.key)}
@@ -407,7 +412,7 @@
                     type="checkbox"
                     checked={Boolean(picked[row.id])}
                     disabled={row.disabled}
-                    title={row.disabled ? t("exportGrpcUnsupported") : undefined}
+                    title={row.disabled ? t("exportProtocolUnsupported") : undefined}
                     onchange={() => toggleOne(row.id)}
                     aria-label={row.name}
                   />
@@ -464,8 +469,12 @@
 
     <div class="modal-actions">
       <span class="grow"></span>
-      <button class="btn btn-ghost" type="button" onclick={close}>{t("close")}</button>
+      <button class="btn btn-ghost" type="button" onclick={close}>
+        <Icon name="cancel" />
+        {t("close")}
+      </button>
       <button class="btn btn-primary" type="button" disabled={!count || busy} onclick={submit}>
+        <Icon name="export" />
         {t("exportCollection")} · {count}
       </button>
     </div>

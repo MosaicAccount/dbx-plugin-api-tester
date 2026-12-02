@@ -5,21 +5,27 @@
    * 只发事件、不改数据，所有变更都交给 store 的 patchKV / removeKV，
    * 这样这一份组件同时服务三处表单，行为不会各自漂移。
    */
+  import { tick } from "svelte";
   import TemplateInput from "./TemplateInput.svelte";
-  import { appendKVOnEnter, patchKV, removeKV, state as appState } from "../lib/store.js";
+  import { shouldAppendRowOnEnter } from "../lib/model.js";
+  import { addKV, patchKV, removeKV, state as appState } from "../lib/store.js";
 
   let { t, scope, listName, rows = [], namePlaceholder = "", valuePlaceholder = "" } = $props();
 
+  /** 追加行之后把焦点交给新行的「键」输入框，否则下一个字符会落在上一行。 */
+  async function focusLastRowKey(container) {
+    await tick();
+    const inputs = container?.querySelectorAll(".kv-row:last-child input");
+    if (inputs && inputs[1]) inputs[1].focus();
+  }
+
   function onKey(event, index) {
-    if (event.key !== "Enter") return;
-    if (!appendKVOnEnter(scope, listName, index)) return;
+    if (!shouldAppendRowOnEnter(event, index, rows.length)) return;
     event.preventDefault();
-    // 新增行在下一帧渲染，聚焦它的「键」输入框。
-    queueMicrotask(() => {
-      const container = event.target.closest(".kv-editor");
-      const inputs = container?.querySelectorAll(".kv-row:last-child input");
-      if (inputs && inputs[1]) inputs[1].focus();
-    });
+    // 容器要在同步阶段取好：事件派发结束后 currentTarget 会失效，target 才一直有效。
+    const container = event.target.closest(".kv-editor");
+    addKV(scope, listName);
+    void focusLastRowKey(container);
   }
 </script>
 

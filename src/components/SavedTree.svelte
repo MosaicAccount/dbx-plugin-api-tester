@@ -6,15 +6,18 @@
    * 折叠状态放在 store 的 collapsedFolders 里，切换目录时不丢失。
    */
   import { onMount } from "svelte";
-  import { collapsedFolders, toggleFolder } from "../lib/store.js";
+  import { collapsedFolders, savedQuery, toggleFolder } from "../lib/store.js";
   import {
     collectFolders,
     entryMethod,
+    filterSavedIndex,
     methodTone,
-    stripMethodPrefix,
+    protocolLabel,
     protocolTone,
+    savedDisplayName,
     shouldShowMethod,
   } from "../lib/model.js";
+  import SavedName from "./SavedName.svelte";
 
   let {
     t,
@@ -34,6 +37,16 @@
   // 不能在这里调用 store 里的 listFolders()，那会把依赖藏在函数内部，变更不会触发重算。
   const folders = $derived(collectFolders(folderIndex, savedIndex));
 
+  /** 搜索词；空串表示不过滤。 */
+  const query = $derived($savedQuery.trim());
+  const searching = $derived(query.length > 0);
+
+  /**
+   * 搜索时只保留命中的接口，目录树随之只长出发往这些接口的分支。
+   * 空搜索词下 filterSavedIndex 原样返回 savedIndex，所以两种状态共用下面同一棵树的构造。
+   */
+  const visibleItems = $derived(filterSavedIndex(savedIndex, query));
+
   /** 把扁平列表构造成树。空目录也要保留，否则新建的空目录看不见。 */
   const tree = $derived.by(() => {
     const root = { path: "", name: "", children: new Map(), items: [] };
@@ -49,8 +62,9 @@
       }
       return node;
     };
-    for (const folder of folders) ensure(folder);
-    for (const item of savedIndex) {
+    // 搜索时不再补空目录：没有命中的目录不该在结果里留下空壳。
+    if (!searching) for (const folder of folders) ensure(folder);
+    for (const item of visibleItems) {
       const folder = String(item.folder || "");
       if (folder) ensure(folder).items.push(item);
       else root.items.push(item);
@@ -67,6 +81,8 @@
   }
 
   const isEmpty = $derived(savedIndex.length === 0 && folders.length === 0);
+  /** 有搜索词但一条都没命中：要和"还没保存过"区分开，提示会误导用户。 */
+  const noMatch = $derived(searching && visibleItems.length === 0);
 
   /**
    * 指针拖拽。
@@ -224,6 +240,7 @@
 </script>
 
 {#snippet requestRow(item, depth)}
+  {@const label = savedDisplayName(item) || t("untitled")}
   <div
     class="side-item"
     class:is-active={item.id === activeSavedId}
@@ -231,6 +248,7 @@
     role="button"
     tabindex="0"
     data-request-id={item.id}
+    title={label}
     style:padding-left={depth ? `${8 + depth * 12}px` : undefined}
     onclick={() => {
       // 拖拽结束后浏览器仍会补一次 click，这里要挡掉，避免顺手打开请求。
@@ -248,13 +266,14 @@
     }}
   >
     <div class="side-item-top">
-      <span class="proto-badge is-{protocolTone(item.protocol)}">{item.protocol === "grpc" ? "GRPC" : "HTTP"}</span>
+      <span class="proto-badge is-{protocolTone(item.protocol)}">{protocolLabel(item.protocol)}</span>
       {#if shouldShowMethod(item)}
         <span class="method-tag is-{methodTone(entryMethod(item))}">{entryMethod(item)}</span>
       {/if}
       <!-- 名称里已经带了动词时（自动命名会存成 "GET /download"）不再重复显示，
-           否则这行会变成 "GET GET /download"。只影响显示，存的还是原名。 -->
-      <span class="side-name">{stripMethodPrefix(item.name || t("untitled"), entryMethod(item))}</span>
+           否则这行会变成 "GET GET /download"。只影响显示，存的还是原名。
+           搜索时由 SavedName 把超长名称收成命中窗口并高亮。 -->
+      <SavedName text={label} {query} />
       <span class="side-actions">
         <button
           class="icon-btn"
@@ -276,7 +295,8 @@
 {/snippet}
 
 {#snippet folderNode(node, depth)}
-  {@const collapsed = $collapsedFolders.has(node.path)}
+  <!-- 搜索时强制展开：结果被折叠在目录里等于没搜到。 -->
+  {@const collapsed = !searching && $collapsedFolders.has(node.path)}
   <div
     class="folder-head"
     class:is-collapsed={collapsed}
@@ -357,12 +377,14 @@
 
 {#if isEmpty}
   <div class="side-empty">{t("savedEmpty")}</div>
+{:else if noMatch}
+  <div class="side-empty">{t("searchNoMatch", { query })}</div>
 {:else}
   {#each sortedChildren(tree) as child (child.path)}
     {@render folderNode(child, 0)}
   {/each}
   {#if tree.items.length}
-    {@const rootCollapsed = $collapsedFolders.has("")}
+    {@const rootCollapsed = !searching && $collapsedFolders.has("")}
     <div
       class="folder-head"
       class:is-collapsed={rootCollapsed}

@@ -9,6 +9,7 @@
   import {
     ERROR_HINT_KEYS,
     dispositionFileName,
+    eventStreamFallbackKey,
     fileNameFromUrl,
     formatBytes,
     headerValue,
@@ -16,7 +17,16 @@
     responseFileSizeBytes,
     statusTone,
   } from "../lib/model.js";
-  import { cancelCurrentRequest, cancelDownload, copyResponse, downloadResponse, setResponseTab } from "../lib/store.js";
+  import {
+    cancelCurrentRequest,
+    cancelDownload,
+    clearStreamTimeline,
+    copyResponse,
+    downloadResponse,
+    setResponseTab,
+  } from "../lib/store.js";
+  import Icon from "./Icon.svelte";
+  import StreamTimeline from "./StreamTimeline.svelte";
 
   let {
     t,
@@ -30,93 +40,36 @@
   } = $props();
 
   /**
-   * 交互式会话期间，右栏显示的是「时间线」而不是一次性响应：
+   * 流式会话（gRPC 交互式流 / SSE / WS）右栏显示时间线：
    * 发出与收到按到达顺序排列，服务端的回复不挂在某条消息下面。
    */
   const timeline = $derived(Array.isArray(stream?.timeline) ? stream.timeline : []);
   /** 会话还在（连接中/已连接/半关闭）时即使还没有消息也要显示时间线，避免看起来像"没发起请求"。 */
   const streamActive = $derived(["connecting", "open", "halfClosed"].includes(stream?.state));
-  const showTimeline = $derived(protocol === "grpc" && (timeline.length > 0 || streamActive));
-  const streamStateLabel = $derived.by(() => {
-    switch (stream?.state) {
-      case "connecting":
-        return t("connecting");
-      case "open":
-        return stream?.kind === "server" ? t("streamReceiving") : t("streamOpen");
-      case "halfClosed":
-        // 客户端流是"等那一条响应"，双向流是"继续收"。
-        return stream?.kind === "client" ? t("streamWaitingReply") : t("streamHalfClosed");
-      case "ended":
-        return t("streamEnded");
-      case "error":
-        return t("streamError");
-      default:
-        return "";
-    }
-  });
-
-  // 等待回复时每秒刷新一次，让用户看到"已经等了多久"，而不是干等着转圈。
-  let now = $state(Date.now());
-  $effect(() => {
-    if (stream?.state !== "halfClosed") return;
-    const timer = setInterval(() => (now = Date.now()), 1000);
-    return () => clearInterval(timer);
-  });
-  const waitedSeconds = $derived(
-    stream?.waitingSince ? Math.max(0, Math.round((now - stream.waitingSince) / 1000)) : 0,
+  // gRPC 会话之外，HTTP 响应也可能是事件流（http/send 自动识别后返回 stream）。
+  const showTimeline = $derived(
+    Boolean(stream?.kind) || streamActive || (protocol === "grpc" && timeline.length > 0),
   );
-
-  /** 顶部计数：发送 / 收到。服务端流没有"已发送"的概念，只显示收到的条数。 */
-  const counts = $derived.by(() => {
-    const sent = Number(stream?.outSeq) || 0;
-    const received = Number(stream?.inSeq) || 0;
-    // 服务端流的请求在 open 时随建流发出，不存在"已发送 N 条"的概念。
-    if (stream?.kind === "server") return received ? t("streamReceivedCount", { count: received }) : "";
-    if (sent && received) return t("streamCounts", { sent, received });
-    if (sent) return t("streamSentCount", { count: sent });
-    if (received) return t("streamReceivedCount", { count: received });
-    return "";
-  });
-
-  /** 时间线正文的语法高亮缓存：条目对象引用稳定，按对象缓存即可，避免每次重渲染都重新高亮。 */
-  const bodyCache = new Map();
-  /** 超过这个长度的正文不做高亮：逐字符扫描太贵，长消息直接按纯文本展示。 */
-  const HIGHLIGHT_LIMIT = 200000;
-
-  function bodyHTML(entry) {
-    if (bodyCache.has(entry)) return bodyCache.get(entry);
-    const text = String(entry.text ?? "");
-    let html = null;
-    if (text && text.length <= HIGHLIGHT_LIMIT) {
-      try {
-        html = highlightJSON(prettyJSON(text));
-      } catch {
-        html = null;
-      }
-    }
-    if (bodyCache.size > 800) bodyCache.clear();
-    bodyCache.set(entry, html);
-    return html;
-  }
-
-  /** 相对会话开始的时间：1 秒以内用毫秒，之后用秒并保留一位小数。 */
-  function formatAt(ms) {
-    const value = Number(ms) || 0;
-    if (value <= 0) return "";
-    if (value < 1000) return `${value} ms`;
-    return `${(value / 1000).toFixed(value < 10000 ? 1 : 0)} s`;
-  }
-
-  /** 方向标签：发送用「发送」，收到用「收到」。 */
-  function entryTag(entry) {
-    return entry.type === "out" ? t("sendMessage") : t("streamReceived");
-  }
 
   // 响应面板必须用"响应"语义的标签：请求面板已经占用了「请求体 / 请求头」，
   // 这里沿用同一组文案会让人以为看到的是刚刚填的请求。
   // 还没有响应时用当前请求协议判断，gRPC 下也能显示「响应元数据」。
   const activeProtocol = $derived(response?.protocol || protocol);
   const headersTabLabel = $derived(activeProtocol === "grpc" ? t("responseMetadata") : t("responseHeadersTab"));
+  /** 事件流 / WebSocket 没有「响应体」页：内容就是时间线，默认停在时间线。 */
+  const streamingResponse = $derived(
+    Boolean(response?.data?.stream?.streamId) || stream?.kind === "sse" || stream?.kind === "ws",
+  );
+  /**
+   * 时间线是「消息」页，和「响应头」并列，而不是永远压在响应区最上面。
+   *
+   * 之前时间线无条件渲染，导致 WS/SSE/gRPC 流会话期间「响应头」标签点了没反应
+   * （标签高亮切了，内容还是时间线）——握手响应头、gRPC metadata 都看不到。
+   * 现在两者是平级标签，默认停在消息页。
+   */
+  const activeTab = $derived(responseTab);
+  /** 消息页的标签文案：流式会话叫「消息」，一元响应叫「响应体」。 */
+  const bodyTabLabel = $derived(showTimeline ? t("messages") : t("responseBody"));
 
   const hint = $derived.by(() => {
     if (response?.kind !== "error") return "";
@@ -150,6 +103,8 @@
     const data = response?.data;
     if (response?.protocol !== "http" || !data) return [];
     const badges = [{ text: `${data.status} ${data.statusText || ""}`.trim(), tone: statusTone(data.status) }];
+    // 事件流给一个常驻徽标：用户一眼就知道这个响应不是"读完就完"的正文。
+    if (data.stream?.streamId) badges.push({ text: t("sseStreamBadge"), tone: "info" });
     if (data.truncated && !fileResponse) badges.push({ text: t("truncatedBadge"), tone: "warn" });
     if (Array.isArray(data.redirects) && data.redirects.length) {
       badges.push({
@@ -169,7 +124,8 @@
     // 文件响应标的是整份文件的大小，和文件卡片、下载按钮保持一致；普通响应标实际收到的
     // 正文大小。两边各标一个数（12 MB 的卡片配 3 MB 的顶部）只会让人怀疑哪个是真的。
     const fileBytes = fileResponse ? responseFileSizeBytes(data) : 0;
-    items.push(formatBytes(fileBytes > 0 ? fileBytes : data.sizeBytes));
+    // 事件流的响应体没有"一次读完的大小"，0 B 只会误导。
+    if (!data.stream?.streamId) items.push(formatBytes(fileBytes > 0 ? fileBytes : data.sizeBytes));
     return items;
   });
 
@@ -177,7 +133,7 @@
     const data = response?.data;
     if (response?.protocol !== "grpc" || !data) return [];
     const status = data.status || { name: data.ok ? "OK" : "ERROR", code: data.ok ? 0 : -1 };
-    // 主动终止时状态码一定是 Canceled，用中性的「已终止」比红色的 Canceled 更准确。
+    // 主动取消时状态码一定是 Canceled，用中性的「已取消」比红色的 Canceled 更准确。
     const badges = [
       data.canceled ? { text: t("canceledBadge"), tone: "warn" } : { text: status.name || "OK", tone: data.ok ? "ok" : "err" },
     ];
@@ -193,6 +149,26 @@
     }
     if (data.truncated) badges.push({ text: t("truncatedBadge"), tone: "warn" });
     return badges;
+  });
+
+  /**
+   * WebSocket 握手结果只放状态码。
+   *
+   * 协商到的子协议与扩展不再做成胶囊：它们本身就是响应头
+   * （Sec-WebSocket-Protocol / Sec-WebSocket-Extensions），「响应头」页里
+   * 已经逐条列出原文。同一屏出现三遍（胶囊、表头行、说明句）只会让人怀疑
+   * 哪一个是准的；要看原始报文就去响应头页。
+   */
+  const wsBadges = $derived.by(() => {
+    const data = response?.data;
+    if (response?.protocol !== "ws" || !data) return [];
+    return [{ text: `${data.status} ${data.statusText || ""}`.trim(), tone: "ok" }];
+  });
+
+  const wsMeta = $derived.by(() => {
+    const data = response?.data;
+    if (response?.protocol !== "ws" || !data) return [];
+    return Number.isFinite(data.elapsedMs) ? [`${data.elapsedMs} ms`] : [];
   });
 
   const grpcMeta = $derived.by(() => {
@@ -263,11 +239,27 @@
         httpBadges.length > 0 ||
         httpMeta.length > 0 ||
         grpcBadges.length > 0 ||
-        grpcMeta.length > 0),
+        grpcMeta.length > 0 ||
+        wsBadges.length > 0 ||
+        wsMeta.length > 0),
   );
 
   /** 没有正文可复制时禁用按钮，比点一下再弹「没有可复制的内容」更直接。 */
   const canCopy = $derived(Boolean(responseText(response)));
+
+  /**
+   * 请求期望事件流、服务端却回了普通响应时的提示。
+   *
+   * SSE 由 http/send 按 Content-Type 自动识别，所以"用户想调 SSE"只能从请求侧
+   * 推断（见 expectsEventStream）。没有这条提示时，用户看到普通响应会以为 SSE
+   * 调试没生效。
+   */
+  const sseFallbackHint = $derived.by(() => {
+    const data = response?.data;
+    if (response?.protocol !== "http" || response?.kind !== "done" || !data) return "";
+    const key = eventStreamFallbackKey(data.request, data);
+    return key ? t(key) : "";
+  });
 
   /** gRPC 调用失败但拿到了 status 时，同样给一条排错提示。 */
   const grpcHint = $derived.by(() => {
@@ -321,21 +313,30 @@
             <span class="pill pill--{badge.tone}">{badge.text}</span>
           {/each}
           {#each grpcMeta as item (item)}<span class="meta">{item}</span>{/each}
+        {:else if response?.protocol === "ws"}
+          {#each wsBadges as badge (badge.text)}
+            <span class="pill pill--{badge.tone}" title={badge.title}>{badge.text}</span>
+          {/each}
+          {#each wsMeta as item (item)}<span class="meta">{item}</span>{/each}
         {/if}
       </span>
     </div>
   {/if}
 
   <div class="tabs tabs--response">
-    <button class="tab" class:is-active={responseTab === "body"} type="button" onclick={() => setResponseTab("body")}>
-      {t("responseBody")}
-    </button>
-    <button class="tab" class:is-active={responseTab === "headers"} type="button" onclick={() => setResponseTab("headers")}>
+    <!-- 消息页与响应头页平级：流式会话下两者都要能点开。 -->
+    {#if showTimeline || !streamingResponse}
+      <button class="tab" class:is-active={activeTab === "body"} type="button" onclick={() => setResponseTab("body")}>
+        {bodyTabLabel}
+      </button>
+    {/if}
+    <button class="tab" class:is-active={activeTab === "headers"} type="button" onclick={() => setResponseTab("headers")}>
       {headersTabLabel}
     </button>
-    {#if activeProtocol !== "grpc"}
-      <!-- 顺序即阅读顺序：先看响应，再看响应头，最后才核对到底发了什么。 -->
-      <button class="tab" class:is-active={responseTab === "request"} type="button" onclick={() => setResponseTab("request")}>
+    {#if activeProtocol !== "grpc" && activeProtocol !== "ws"}
+      <!-- 顺序即阅读顺序：先看响应，再看响应头，最后才核对到底发了什么。
+           WS 没有独立的「实际请求」页：握手请求头就在左侧编辑器里，不重复展示。 -->
+      <button class="tab" class:is-active={activeTab === "request"} type="button" onclick={() => setResponseTab("request")}>
         {t("sentRequestTab")}
       </button>
     {/if}
@@ -410,6 +411,7 @@
             disabled={download.canceling}
             onclick={() => void cancelDownload()}
           >
+            <Icon name="cancel" />
             {download.canceling ? t("stopping") : t("stopDownload")}
           </button>
         </div>
@@ -427,97 +429,32 @@
       </div>
     {/if}
 
-    {#if showTimeline}
-      <div class="timeline" role="log" aria-live="polite" aria-label={t("response")}>
-        <div class="timeline-head">
-          <span class="timeline-dot" data-tone={stream?.state === "error" ? "err" : stream?.state === "ended" ? "done" : "live"} aria-hidden="true"></span>
-          <span class="timeline-state" data-tone={stream?.state === "error" ? "err" : stream?.state === "ended" ? "done" : "live"}>
-            {streamStateLabel}
-          </span>
-          {#if stream?.kind}
-            <span class="timeline-kind">{stream.kind === "server" ? t("serverStreaming") : stream.kind === "bidi" ? t("bidiStreaming") : t("clientStreaming")}</span>
-          {/if}
-          {#if counts}
-            <span class="timeline-counts">{counts}</span>
-          {/if}
-          <span class="grow"></span>
-          {#if stream?.state === "halfClosed" && waitedSeconds > 0}
-            <span class="timeline-wait">{t("streamWaitedSeconds", { seconds: waitedSeconds })}</span>
-          {/if}
-          {#if stream?.dropped > 0}
-            <span class="pill pill--warn">{t("streamDropped", { count: stream.dropped })}</span>
-          {/if}
-        </div>
-
-        {#if timeline.length === 0}
-          <!-- 连接状态已经在上面的头部行里，这里只说明"还没有消息"，不再重复"已连接"。 -->
-          <p class="timeline-empty">
-            {stream?.kind === "server" ? t("streamWaitingPush") : t("streamNoMessages")}
-          </p>
-        {:else}
-          <ol class="timeline-list">
-            {#each timeline as entry, index (index)}
-              <li class="tl-item" data-type={entry.type}>
-                {#if entry.type === "note"}
-                  <div class="tl-note">{entry.text}</div>
-                {:else if entry.type === "status"}
-                  <!-- 终态不是一条消息：不套消息卡，也不用竖条，只做时间线的收尾行。 -->
-                  <div class="tl-final" data-ok={String(Boolean(entry.ok))}>
-                    <div class="tl-final-head">
-                      <span class="tl-tag" data-type={entry.ok ? "status" : "error"}>
-                        {entry.ok ? t("streamStatusOk") : t("streamStatusFailed")}
-                      </span>
-                      <span class="tl-final-code">{entry.status?.name || "status"}</span>
-                      <span class="grow"></span>
-                      {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
-                    </div>
-                    <!-- 错误原因经常是一整句（transport / connection / desc=…），单独一行换行展示。 -->
-                    {#if entry.text}<p class="tl-final-msg">{entry.text}</p>{/if}
-                  </div>
-                {:else}
-                  <div class="tl-card" data-type={entry.type}>
-                    <div class="tl-head">
-                      <span class="tl-tag" data-type={entry.type}>{entryTag(entry)}</span>
-                      <span class="tl-seq">#{entry.seq}</span>
-                      <span class="grow"></span>
-                      {#if entry.at}<span class="tl-time">{formatAt(entry.at)}</span>{/if}
-                    </div>
-                    {#if entry.text}
-                      {@const html = bodyHTML(entry)}
-                      {#if html}
-                        <pre class="tl-code">{@html html}</pre>
-                      {:else}
-                        <pre class="tl-code is-plain">{entry.text}</pre>
-                      {/if}
-                    {/if}
-                  </div>
-                {/if}
-              </li>
-            {/each}
-          </ol>
-        {/if}
-      </div>
-    {:else if !response}
+    {#if showTimeline && activeTab === "body"}
+      <StreamTimeline {t} {stream} onclear={clearStreamTimeline} />
+    {:else if !response && !showTimeline}
+      <!-- 只有"既没有响应、也没有会话"才是真空态。流式会话在非消息页时
+           要继续往下走，否则「响应头 / 响应元数据」永远显示"还没有响应"。 -->
       <div class="response-empty">
         <strong>{t("emptyResponse")}</strong>
         <span>{t("emptyResponseHint")}</span>
       </div>
-    {:else if response.kind === "loading"}
+    {:else if response?.kind === "loading"}
       <div class="response-loading">
         <span class="spinner"></span>
         <span>{canceling ? t("stopping") : t("loading")}</span>
         <span class="grow"></span>
-        <!-- 响应迟迟不回来时，用户不必回到顶部找终止按钮。 -->
+        <!-- 响应迟迟不回来时，用户不必回到顶部找取消按钮。 -->
         <button
           class="btn btn-secondary btn-sm"
           type="button"
           disabled={canceling}
           onclick={() => void cancelCurrentRequest()}
         >
+          <Icon name="cancel" />
           {canceling ? t("stopping") : t("stop")}
         </button>
       </div>
-    {:else if response.kind === "error"}
+    {:else if response?.kind === "error"}
       <div class="response-error">
         <div class="response-error-title">
           {response.errorKind === "canceled" ? t("requestCanceled") : failureLabel}
@@ -526,11 +463,32 @@
           <pre class="response-error-code">{response.error}</pre>
         {/if}
         {#if hint}<div class="hint">{hint}</div>{/if}
+        {#if response.errorDetails?.status}
+          <!-- 握手失败时服务端回了什么，比"被拒绝"这句话有用得多：
+               401/403 的正文往往直接写着原因，响应头能看到代理与鉴权线索。 -->
+          <div class="section-title">{t("wsHandshakeResponse")}</div>
+          <div class="request-target">
+            <span class="method-chip">{response.errorDetails.status}</span>
+            <span class="request-target-url">{response.errorDetails.url || ""}</span>
+          </div>
+          {@render headerTable(response.errorDetails.headers)}
+          {#if response.errorDetails.bodyPreview}
+            <div class="section-title">{t("wsHandshakeBody")}</div>
+            <pre class="code-block">{response.errorDetails.bodyPreview}</pre>
+          {/if}
+        {/if}
       </div>
-    {:else if response.protocol === "http"}
+    {:else if response?.protocol === "http"}
+      {#if sseFallbackHint}
+        <!-- 请求声明了要事件流、服务端却回了普通响应：面板照常展示，但必须说明
+             这不是事件流，否则用户会以为 SSE 调试没生效。 -->
+        <p class="hint">{sseFallbackHint}</p>
+      {/if}
       {@render httpResult(response.data, body)}
+    {:else if response?.protocol === "ws"}
+      {@render wsResult(response.data)}
     {:else}
-      {@render grpcResult(response.data)}
+      {@render grpcResult(response?.data)}
     {/if}
   </div>
 </section>
@@ -599,6 +557,18 @@
   {/if}
 {/snippet}
 
+{#snippet wsResult(data)}
+  {#if !data}
+    <div class="side-empty">{t("emptyBody")}</div>
+  {:else if responseTab === "headers"}
+    <!-- 握手响应头：Sec-WebSocket-Accept / Sec-WebSocket-Protocol 的原文都在这里。 -->
+    <div class="section-title">{t("responseHeaders")}</div>
+    {@render headerTable(data.headers)}
+  {:else}
+    <div class="side-empty">{t("wsNoBodyTab")}</div>
+  {/if}
+{/snippet}
+
 {#snippet httpResult(data, presented)}
   {#if !data}
     <div class="side-empty">{t("emptyBody")}</div>
@@ -611,7 +581,7 @@
 
     <div class="section-title">{t("responseHeaders")}</div>
     {@render headerTable(data.headers)}
-  {:else if responseTab === "request"}
+  {:else if activeTab === "request"}
     <!-- 「实际请求」独立成页：响应那两页只放响应，核对"我到底发了什么"不必和响应混着看。 -->
     {@const sent = data.request}
     {#if sent}
@@ -707,17 +677,22 @@
 {/snippet}
 
 {#snippet grpcResult(data)}
-  {#if !data}
-    <div class="side-empty">{t("emptyBody")}</div>
-  {:else if responseTab === "headers"}
+  {#if responseTab === "headers"}
+    <!--
+      流式会话的 header/trailer 由 wait 在终态返回，存在 stream 里；
+      一元调用则挂在 response.data 上。两者都要能显示，否则流式调用
+      的「响应元数据」页永远是空的。
+    -->
     <div class="section-title">{t("metadata")}</div>
-    {@render headerTable(data.metadata)}
+    {@render headerTable(stream?.metadata?.length ? stream.metadata : data?.metadata)}
     <div class="section-title">{t("trailers")}</div>
-    {@render headerTable(data.trailers)}
+    {@render headerTable(stream?.trailers?.length ? stream.trailers : data?.trailers)}
+  {:else if !data}
+    <div class="side-empty">{t("emptyBody")}</div>
   {:else}
     {@const status = data.status || { name: data.ok ? "OK" : "ERROR", code: data.ok ? 0 : -1 }}
     {#if data.canceled}
-      <!-- 被终止的调用仍然保留已经收到的消息，下面继续渲染。 -->
+      <!-- 被取消的调用仍然保留已经收到的消息，下面继续渲染。 -->
       <p class="response-note">{t("hintCanceled")}</p>
     {:else if !data.ok && status.message}
       <div class="response-error">
@@ -748,270 +723,6 @@
 {/snippet}
 
 <style>
-  /* 会话时间线：一条消息一张卡片，和一元响应的代码块保持同一套观感。 */
-  .timeline {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    height: 100%;
-    padding: 12px 14px 16px;
-    overflow: auto;
-  }
-
-  .timeline-head {
-    position: sticky;
-    top: -12px;
-    z-index: 1;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: -12px -14px 0;
-    padding: 10px 14px;
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .timeline-dot {
-    width: 7px;
-    height: 7px;
-    flex: none;
-    border-radius: 50%;
-    background: var(--muted);
-  }
-
-  .timeline-dot[data-tone="live"] {
-    background: var(--success);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
-  }
-
-  .timeline-dot[data-tone="err"] {
-    background: var(--danger);
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .timeline-dot[data-tone="live"] {
-      animation: tl-pulse 2.4s ease-in-out infinite;
-    }
-
-    @keyframes tl-pulse {
-      0%,
-      100% {
-        opacity: 1;
-      }
-      50% {
-        opacity: 0.4;
-      }
-    }
-  }
-
-  .timeline-state {
-    font-weight: 600;
-    color: var(--fg);
-  }
-
-  .timeline-state[data-tone="err"] {
-    color: var(--danger);
-  }
-
-  .timeline-kind {
-    padding: 1px 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    font-size: 10.5px;
-    color: var(--muted);
-  }
-
-  .timeline-counts {
-    font-variant-numeric: tabular-nums;
-  }
-
-  .timeline-wait {
-    font-variant-numeric: tabular-nums;
-  }
-
-  .timeline-empty {
-    margin: 0;
-    padding: 14px 4px;
-    color: var(--muted);
-    font-size: 12px;
-  }
-
-  .timeline-list {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .tl-item {
-    margin: 0;
-  }
-
-  /* 方向靠左侧细条 + 标签色区分，扫视时不用读文字。 */
-  .tl-card {
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--border);
-    border-radius: 8px;
-    background: color-mix(in srgb, var(--fg) 3%, var(--panel));
-    overflow: hidden;
-  }
-
-  .tl-card[data-type="out"] {
-    border-left-color: var(--primary);
-  }
-
-  .tl-card[data-type="in"] {
-    border-left-color: var(--success);
-  }
-
-  .tl-card[data-type="error"] {
-    border-left-color: var(--danger);
-  }
-
-  .tl-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 10px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  /* 标签/序号/耗时都是单行短内容：禁止被长正文挤窄，否则中文标签会竖排成「状/态」。 */
-  .tl-tag {
-    flex: none;
-    padding: 1px 6px;
-    border-radius: 4px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    color: var(--primary);
-    background: color-mix(in srgb, var(--primary) 12%, transparent);
-  }
-
-  .tl-tag[data-type="in"] {
-    color: var(--success);
-    background: color-mix(in srgb, var(--success) 12%, transparent);
-  }
-
-  .tl-tag[data-type="status"] {
-    color: var(--success);
-    background: color-mix(in srgb, var(--success) 12%, transparent);
-  }
-
-  .tl-tag[data-type="error"] {
-    color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-  }
-
-  .tl-seq {
-    flex: none;
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-    color: var(--fg);
-  }
-
-  .tl-time {
-    flex: none;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* 终态收尾行：成功只是一行灰字，失败才给整块底色，视觉上和"消息"区分开。 */
-  .tl-final {
-    padding: 8px 10px;
-    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-    border-radius: 8px;
-    background: color-mix(in srgb, var(--fg) 2%, var(--panel));
-  }
-
-  .tl-final[data-ok="false"] {
-    border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
-    border-left: 3px solid var(--danger);
-    padding-left: 8px;
-    background: color-mix(in srgb, var(--danger) 6%, var(--panel));
-  }
-
-  .tl-final-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  .tl-final-code {
-    flex: none;
-    white-space: nowrap;
-    font-family: var(--font-mono);
-    font-weight: 700;
-    color: var(--success);
-  }
-
-  .tl-final[data-ok="false"] .tl-final-code {
-    color: var(--danger);
-  }
-
-  /* 错误原因经常是一整句（transport / desc=…）：独占一行、可换行、超高时内部滚动。 */
-  .tl-final-msg {
-    margin: 6px 0 0;
-    max-height: 180px;
-    overflow: auto;
-    color: var(--fg);
-    font-family: var(--font-mono);
-    font-size: 11.2px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .tl-code {
-    margin: 0;
-    padding: 10px 12px;
-    overflow: auto;
-    max-height: 320px;
-    font-family: var(--font-mono);
-    font-size: 11.8px;
-    line-height: 1.55;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .tl-code.is-plain {
-    color: var(--fg);
-  }
-
-  .tl-note {
-    padding: 2px 0;
-    color: var(--muted);
-    font-size: 10.5px;
-    letter-spacing: 0.04em;
-    text-align: center;
-    text-transform: uppercase;
-  }
-
-  @media (max-width: 620px) {
-    .timeline {
-      padding: 10px 10px 14px;
-    }
-
-    .timeline-head {
-      margin: -10px -10px 0;
-      padding: 8px 10px;
-    }
-
-    .timeline-kind {
-      display: none;
-    }
-  }
-
   .grow {
     flex: 1;
   }

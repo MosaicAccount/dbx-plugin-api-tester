@@ -72,6 +72,17 @@ export const STREAM_DURATION_MIN = 60000;
 export const STREAM_DURATION_MAX = 7200000;
 
 /**
+ * WebSocket 的限额，必须与 backend/internal/wstool 保持一致。
+ *
+ * 握手超时沿用 HTTP 的默认值与上限（同一处输入不该按协议给出两个数）；
+ * 单条消息 1 MB 是 v1 的既定边界：超过就由 sidecar 以 1009 结束会话。
+ */
+export const WS_TIMEOUT_DEFAULT = 30000;
+export const WS_MESSAGE_LIMIT = 1024 * 1024;
+/** 子协议候选的数量上限；再多只是把握手头写长，没有实际意义。 */
+export const WS_SUBPROTOCOL_LIMIT = 16;
+
+/**
  * 把响应体流式保存到本地文件时的限额。
  *
  * 大小未知，所以走"边收边写"：每次从 sidecar 读一块、写一块，内存里只留一块。
@@ -176,7 +187,7 @@ export function normalizeBodyType(id) {
  * 这两种标准方法就永远没法新建。更冷门的方法用下拉里的「自定义方法」入口。
  */
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"];
-export const PROTOCOLS = ["http", "grpc"];
+export const PROTOCOLS = ["http", "grpc", "ws"];
 
 /** @returns {{ name: string, value: string, enabled: boolean }} */
 export function blankKV() {
@@ -222,6 +233,50 @@ export function defaultGrpc(settings) {
     services: [],
     methods: [],
   };
+}
+
+/**
+ * WebSocket 请求的默认配置。
+ *
+ * 与 http / grpc 平级、独立成块：WS 没有 method/body，URL 是 ws:// 或 wss://，
+ * 把它塞进 HTTP 表单只会让两边的语义都变模糊（见 docs/WebSocket 支持设计.md）。
+ */
+export function defaultWs(settings) {
+  return {
+    url: "",
+    // 握手头与子协议是两件事：子协议必须走独立字段，不能用头重复设置。
+    headers: [blankKV()],
+    subprotocols: [],
+    // 消息编辑器的内容随请求保存：重开草稿后还能直接再发一次。
+    messageText: "",
+    timeoutMs: clampNumber(settings?.httpTimeoutMs, WS_TIMEOUT_DEFAULT, 1, TIMEOUT_MAX),
+    skipTlsVerify: false,
+  };
+}
+
+/**
+ * 把用户输入的一串子协议收敛成合法数组。
+ *
+ * 界面用一个逗号分隔的输入框收集候选（比再做一个键值编辑器省一层交互），
+ * 这里负责切分、去重、丢空项；非法 token 留给后端报 -32602，
+ * 前端不再重复实现一遍 RFC 7230 的 token 规则。
+ */
+export function normalizeSubprotocols(value) {
+  // 逗号可能是全角：中文输入法下用户很容易打出「，」，它同样是分隔符而不是内容。
+  const list = Array.isArray(value) ? value : String(value ?? "").split(/[\s,，]+/);
+  const result = [];
+  for (const item of list) {
+    const name = String(item ?? "").trim();
+    if (!name || result.includes(name)) continue;
+    if (result.length >= WS_SUBPROTOCOL_LIMIT) break;
+    result.push(name);
+  }
+  return result;
+}
+
+/** 子协议数组 → 输入框里的展示文本。 */
+export function subprotocolsText(value) {
+  return normalizeSubprotocols(value).join(", ");
 }
 
 /** 交互式会话的时限选项，随请求快照一起保存。 */
@@ -273,6 +328,53 @@ export function normalizeKV(value) {
       enabled: item.enabled !== false,
     }));
   return rows.length ? rows : [blankKV()];
+}
+
+/**
+ * 这个 Enter 是否只是输入法在确认上屏。
+ *
+ * 输入法（拼音、五笔、日文等）用 Enter 确认候选词时会先触发一次 keydown，这类事件带
+ * `isComposing`，部分浏览器只在 `keyCode` 上留 229。它属于文本输入的一部分，不能被
+ * 当成"确认 / 发送 / 新增一行"这类命令：一旦顺着它执行命令并挪动焦点，输入法稍后到达
+ * 的上屏文本就会落进新的焦点，用户看到的就是"刚输入的内容跳走了"。
+ *
+ * @param {{ key?: string, isComposing?: boolean, keyCode?: number } | null | undefined} event
+ */
+export function isComposingEnter(event) {
+  if (!event || event.key !== "Enter") return false;
+  return Boolean(event.isComposing || event.keyCode === 229);
+}
+
+/**
+ * 键值行 / 表单行里按下的 Enter 是否应该追加一行。
+ *
+ * 只有最后一行的 Enter 才追加，让用户在末尾连续录入下一项；输入法确认上屏的那次
+ * Enter 不算（见 isComposingEnter）。
+ *
+ * @param {{ key?: string, isComposing?: boolean, keyCode?: number } | null | undefined} event
+ * @param {number} index 触发按键的行下标
+ * @param {number} length 当前行数
+ */
+export function shouldAppendRowOnEnter(event, index, length) {
+  if (!event || event.key !== "Enter" || isComposingEnter(event)) return false;
+  return index === length - 1;
+}
+
+/**
+ * WS 地址栏按 Enter 时该做什么。
+ *
+ * 地址栏是 WS 的唯一入口，回车是"连到这个地址"的自然表达：已连接时改完地址再回车，
+ * 预期是连到新地址，而不是把当前连接断掉（断开有独立按钮）。所以已连接时返回
+ * `reconnect`，由调用方先关后连；连接中 / 正在关闭时什么都不做，避免重复提交。
+ *
+ * @param {{ state?: string } | null | undefined} stream
+ * @returns {"connect" | "reconnect" | "none"}
+ */
+export function wsEnterAction(stream) {
+  const state = stream?.state || "idle";
+  if (state === "connecting" || state === "closing") return "none";
+  if (state === "open" || state === "halfClosed") return "reconnect";
+  return "connect";
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +592,37 @@ export function resolveGrpcTemplates(grpc, variables) {
     });
   const messages = (Array.isArray(source.messages) ? source.messages : []).map((text) => resolve(text));
   return { grpc: { ...source, target: resolve(source.target), metadata: resolveRows(source.metadata), messages }, missing };
+}
+
+/**
+ * 展开 WebSocket 请求里的变量（URL、握手头、子协议、消息正文）。
+ *
+ * 与 HTTP / gRPC 的展开共用 resolveTemplate：缺失变量在发送前统一提示，
+ * 状态里始终保留 `{{name}}` 原文，换环境重放才有意义。
+ */
+export function resolveWsTemplates(ws, variables) {
+  const map = variables instanceof Map ? variables : activeVariables(variables);
+  const source = ws && typeof ws === "object" ? ws : {};
+  const missing = [];
+  const resolve = (value) => {
+    const result = resolveTemplate(value, map);
+    collectMissing(missing, result);
+    return result.text;
+  };
+  const headers = (Array.isArray(source.headers) ? source.headers : []).map((row) => {
+    if (!row || typeof row !== "object") return row;
+    return { ...row, name: resolve(row.name), value: resolve(row.value) };
+  });
+  return {
+    ws: {
+      ...source,
+      url: resolve(source.url),
+      headers,
+      subprotocols: normalizeSubprotocols(source.subprotocols).map((name) => resolve(name)),
+      messageText: resolve(source.messageText),
+    },
+    missing,
+  };
 }
 
 /** 变量名的合法性；空串表示合法。 */
@@ -1342,6 +1475,39 @@ export function headerValue(headers, name) {
   return "";
 }
 
+/**
+ * 这次请求是否"期望事件流"。
+ *
+ * SSE 不是独立协议：`http/send` 拿到响应头后按 Content-Type 自动识别。所以"用户
+ * 想调 SSE"只能从请求侧推断——Accept 头声明了 text/event-stream，或者 URL 看起来
+ * 是事件流端点。前者是标准做法，后者覆盖"服务端不看 Accept 也照样回事件流"的常见
+ * 情况（本仓库 examples/testserver 的 /sse/* 就是）。
+ *
+ * @param {{ headers?: Array<{ name?: string, value?: string, enabled?: boolean }>, url?: string }} http
+ */
+export function expectsEventStream(http) {
+  const accept = headerValue(
+    (http?.headers || []).filter((row) => row?.enabled !== false),
+    "accept",
+  );
+  if (/text\/event-stream/i.test(accept)) return true;
+  return /\/sse(\/|$|\?)/i.test(String(http?.url || ""));
+}
+
+/**
+ * 请求期望事件流、服务端却返回了普通响应时的提示 key；不需要提示时返回空串。
+ *
+ * 这是 Issue #9「非事件流降级提示」的落点：面板照常展示普通响应，但必须告诉用户
+ * "这不是事件流"，否则用户会以为 SSE 调试没生效。
+ *
+ * @param {{ headers?: Array<object>, url?: string }} http 实际发出的请求
+ * @param {{ stream?: { streamId?: string } } | null | undefined} data 响应
+ */
+export function eventStreamFallbackKey(http, data) {
+  if (!data || data.stream?.streamId) return "";
+  return expectsEventStream(http) ? "sseFallbackHint" : "";
+}
+
 /** Content-Disposition 是否是「附件」：只有 attachment 才表示服务器在给文件。 */
 export function isAttachmentDisposition(value) {
   return /^\s*attachment\b/i.test(String(value || ""));
@@ -1447,11 +1613,14 @@ export function applySnapshot(snapshot, settings) {
     protocol: "http",
     http: defaultHttp(defaults),
     grpc: defaultGrpc(defaults),
+    ws: defaultWs(defaults),
     responseTab: "body",
   };
   if (!snapshot || typeof snapshot !== "object") return next;
 
-  if (snapshot.protocol === "http" || snapshot.protocol === "grpc") next.protocol = snapshot.protocol;
+  // 旧版本把 SSE 存成独立协议；配置就是 http 那一块，直接按 HTTP 加载。
+  if (snapshot.protocol === "grpc") next.protocol = "grpc";
+  if (snapshot.protocol === "ws") next.protocol = "ws";
 
   const http = snapshot.http && typeof snapshot.http === "object" ? snapshot.http : {};
   const rawBodyType = typeof http.bodyType === "string" ? http.bodyType : "none";
@@ -1491,6 +1660,18 @@ export function applySnapshot(snapshot, settings) {
     tls: Boolean(grpc.tls),
     skipTlsVerify: Boolean(grpc.skipTlsVerify),
     stream: normalizeStreamOptions(grpc.stream),
+  };
+
+  // WS 块在旧快照里不存在：给默认值即可，界面会显示一个空表单而不是报错。
+  const ws = snapshot.ws && typeof snapshot.ws === "object" ? snapshot.ws : {};
+  next.ws = {
+    ...defaultWs(defaults),
+    url: typeof ws.url === "string" ? ws.url : "",
+    headers: normalizeKV(ws.headers),
+    subprotocols: normalizeSubprotocols(ws.subprotocols),
+    messageText: typeof ws.messageText === "string" ? ws.messageText : "",
+    timeoutMs: clampNumber(ws.timeoutMs, defaults.httpTimeoutMs, 1, TIMEOUT_MAX),
+    skipTlsVerify: Boolean(ws.skipTlsVerify),
   };
 
   // "request" 是「实际请求」页：快照里保留，回看历史时仍停在原来那一页。
@@ -1541,6 +1722,14 @@ export function toSnapshot(state) {
       timeoutMs: state.grpc.timeoutMs,
       stream: normalizeStreamOptions(state.grpc.stream),
     },
+    ws: {
+      url: state.ws.url,
+      headers: state.ws.headers.map((row) => ({ ...row })),
+      subprotocols: normalizeSubprotocols(state.ws.subprotocols),
+      messageText: state.ws.messageText,
+      timeoutMs: state.ws.timeoutMs,
+      skipTlsVerify: state.ws.skipTlsVerify,
+    },
     responseTab: state.responseTab,
   };
 }
@@ -1566,6 +1755,8 @@ export function fitHistoryPayload(payload, limit = SAVE_LIMIT) {
   const trimmed = { ...payload, historyTruncated: true };
   if (payload?.http) trimmed.http = { ...payload.http, bodyText: "", formRows: [] };
   if (payload?.grpc) trimmed.grpc = { ...payload.grpc, messages: [] };
+  // WS 的消息正文同样只是附录：地址、握手头与子协议才是要留着复用的部分。
+  if (payload?.ws) trimmed.ws = { ...payload.ws, messageText: "" };
   let trimmedSize = 0;
   try {
     trimmedSize = byteLength(JSON.stringify(trimmed));
@@ -1581,6 +1772,17 @@ export function summarize(payload, untitled) {
     const grpc = payload.grpc || {};
     if (grpc.service && grpc.method) return truncate(`${grpc.service}/${grpc.method}`, 54);
     return truncate(grpc.method || grpc.target || untitled, 54);
+  }
+  if (payload.protocol === "ws") {
+    const raw = String(payload.ws?.url || "").trim();
+    if (!raw) return truncate(untitled, 54);
+    try {
+      const parsed = new URL(raw);
+      return truncate(`${parsed.host}${parsed.pathname}${parsed.search}` || raw, 54);
+    } catch {
+      // 非法 URL 就直接用原文，摘要不需要报错。
+      return truncate(raw, 54);
+    }
   }
   const http = payload.http || {};
   let path = http.url || "";
@@ -1601,6 +1803,8 @@ export function summarize(payload, untitled) {
 export function requestMethod(payload) {
   if (!payload) return "";
   if (payload.protocol === "grpc") return String(payload.grpc?.method || "").trim();
+  // WS 没有 HTTP 动词：侧栏不该为它编一个 GET 出来。
+  if (payload.protocol === "ws") return "";
   return String(payload.http?.method || "GET").trim().toUpperCase();
 }
 
@@ -1624,10 +1828,51 @@ export function entryMethod(item) {
 }
 
 /**
- * 协议标签色名：HTTP 与 gRPC 各一种，由样式表映射到主题 token。
+ * 协议标签色名：HTTP / gRPC / SSE 各一种，由样式表映射到主题 token。
  */
 export function protocolTone(protocol) {
-  return protocol === "grpc" ? "grpc" : "http";
+  if (protocol === "grpc") return "grpc";
+  if (protocol === "ws") return "ws";
+  return "http";
+}
+
+/** 协议徽标文案：列表里空间有限，统一用大写短标签。 */
+export function protocolLabel(protocol) {
+  if (protocol === "grpc") return "GRPC";
+  if (protocol === "ws") return "WS";
+  return "HTTP";
+}
+
+/**
+ * 顶部协议标签页文案：空间充足，WebSocket 写全称。
+ * 侧栏 / 历史列表仍用 protocolLabel 的短标签，两者互不影响。
+ */
+export function protocolTabLabel(protocol) {
+  if (protocol === "ws") return "WebSocket";
+  return protocolLabel(protocol);
+}
+
+/**
+ * 导出弹窗里一条请求的展示形态。
+ *
+ * 只有 HTTP 能写进 OpenAPI / Swagger / Postman：gRPC 没有对应的文件格式，WS 是
+ * 长连接会话、也没有可表达的请求/响应模型。两者都展示出来（让用户知道侧栏里
+ * 有这条请求），但都置为不可勾选——否则会出现"已选 3 条、导出 2 条"的困惑。
+ *
+ * @param {{ protocol?: string, method?: string }} entry
+ * @returns {{ method: string, tone: string, disabled: boolean }}
+ */
+export function exportRowShape(entry) {
+  const protocol = entry?.protocol || "http";
+  if (protocol === "grpc") return { method: "gRPC", tone: "other", disabled: true };
+  if (protocol === "ws") return { method: "WS", tone: "other", disabled: true };
+  const method = entry?.method || "GET";
+  return { method, tone: methodTone(method), disabled: false };
+}
+
+/** 这条请求能否写进导出文件；与后端 build 的 `protocol !== "http"` 跳过规则一致。 */
+export function isExportable(entry) {
+  return (entry?.protocol || "http") === "http";
 }
 
 /**
@@ -1688,6 +1933,141 @@ export function shouldShowMethod(item) {
 }
 
 /**
+ * 接口搜索按"用户看到的名称"匹配。
+ *
+ * 侧栏里的动词由独立标签承担，名称列显示的是去掉前缀后的文本；若拿原始名称匹配，
+ * 搜 "get" 会命中所有 GET 请求，所以搜索口径必须和展示保持一致。
+ */
+export function savedDisplayName(item) {
+  return stripMethodPrefix(item?.name || "", entryMethod(item));
+}
+
+/** 把搜索词归一成可比较形式：去首尾空白、小写。 */
+function normalizeSearchQuery(query) {
+  return String(query ?? "").trim().toLowerCase();
+}
+
+/**
+ * 按名称过滤已保存请求。
+ *
+ * 空搜索词原样返回传入数组，调用方可以据此判断"没有过滤"而省掉额外分支。
+ */
+export function filterSavedIndex(savedIndex, query) {
+  const items = savedIndex || [];
+  const needle = normalizeSearchQuery(query);
+  if (!needle) return items;
+  return items.filter((item) => savedDisplayName(item).toLowerCase().includes(needle));
+}
+
+/**
+ * 把名称按命中位置切段，供侧栏高亮渲染：`[{ text, hit }]`。
+ *
+ * 匹配大小写不敏感，但切出来的是原文片段，显示时的写法不会被改写。
+ * 少数语言小写化会改变长度（如 "İ"），那时下标和原文对不上，直接放弃高亮。
+ */
+export function splitHighlight(text, query) {
+  const value = String(text ?? "");
+  const needle = normalizeSearchQuery(query);
+  if (!value || !needle) return [{ text: value, hit: false }];
+
+  const lowerValue = value.toLowerCase();
+  if (lowerValue.length !== value.length) return [{ text: value, hit: false }];
+
+  const parts = [];
+  let cursor = 0;
+  let at = lowerValue.indexOf(needle);
+  while (at >= 0) {
+    if (at > cursor) parts.push({ text: value.slice(cursor, at), hit: false });
+    parts.push({ text: value.slice(at, at + needle.length), hit: true });
+    cursor = at + needle.length;
+    at = lowerValue.indexOf(needle, cursor);
+  }
+  if (cursor === 0) return [{ text: value, hit: false }];
+  if (cursor < value.length) parts.push({ text: value.slice(cursor), hit: false });
+  return parts;
+}
+
+/**
+ * 计算单行名称的"命中窗口"。
+ *
+ * 单行、固定行高时，名称超长用尾部省略会把命中词吃掉（命中词常在名称尾部）。
+ * 这里改为：优先保住命中片段，再把剩余宽度分给前后上下文，被截掉的一侧才画 `…`。
+ *
+ * 返回 null 表示不需要裁切，交给 CSS 的普通省略：
+ * - 没有搜索词、名称放得下、名称里找不到搜索词；
+ * - 命中片段本身长到放不下——硬切只会让两边都不完整。
+ *
+ * @param {string} text 展示名（不含动词前缀）
+ * @param {string} query 搜索词
+ * @param {number} available 可用宽度（px）
+ * @param {(text: string) => number} measure 文本宽度测量函数
+ * @returns {{ start: number, end: number, lead: boolean, trail: boolean } | null}
+ */
+export function buildNameWindow(text, query, available, measure) {
+  const value = String(text ?? "");
+  const needle = normalizeSearchQuery(query);
+  if (!value || !needle || !(available > 0) || typeof measure !== "function") return null;
+  if (measure(value) <= available) return null;
+
+  const at = value.toLowerCase().indexOf(needle);
+  if (at < 0) return null;
+  const matchEnd = at + needle.length;
+  const ellipsisWidth = measure("…");
+  const matchWidth = measure(value.slice(at, matchEnd));
+  if (matchWidth + ellipsisWidth > available) return null;
+
+  let start = at;
+  let stop = matchEnd;
+  let lead = start > 0;
+  let trail = stop < value.length;
+  // 先扣掉首尾省略号，剩下的宽度才是能展示的上下文。
+  let spare = available - matchWidth - (lead ? ellipsisWidth : 0) - (trail ? ellipsisWidth : 0);
+
+  /*
+   * 左右交替各扩一个字符：命中在中间时上下文自然均分；命中贴着一端时，
+   * 只有另一端能扩，额度不会被空着。两侧都扩不动时停下（idle 累计两次）。
+   */
+  let side = "left";
+  let idle = 0;
+  while (idle < 2) {
+    let grew = false;
+    if (side === "left" && start > 0) {
+      const width = measure(value[start - 1]);
+      if (width <= spare) {
+        spare -= width;
+        start -= 1;
+        grew = true;
+      }
+    } else if (side === "right" && stop < value.length) {
+      const width = measure(value[stop]);
+      if (width <= spare) {
+        spare -= width;
+        stop += 1;
+        grew = true;
+      }
+    }
+
+    if (grew) {
+      idle = 0;
+      // 扩到边界后那一侧不再需要省略号，把省下的宽度还给另一侧继续扩。
+      if (start === 0 && lead) {
+        lead = false;
+        spare += ellipsisWidth;
+      }
+      if (stop === value.length && trail) {
+        trail = false;
+        spare += ellipsisWidth;
+      }
+    } else {
+      idle += 1;
+    }
+    side = side === "left" ? "right" : "left";
+  }
+
+  return { start, end: stop, lead, trail };
+}
+
+/**
  * 历史记录行的标题。
  *
  * 历史条目没有自定义名称，摘要形如「GET /hello」或「service/Method」：
@@ -1705,6 +2085,16 @@ export function historyTitle(item) {
 
 /** 保存对话框里的建议名称。 */
 export function suggestName(payload, untitled) {
+  if (payload.protocol === "ws") {
+    const raw = String(payload.ws?.url || "").trim();
+    if (!raw) return untitled;
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.host}${parsed.pathname || "/"}`;
+    } catch {
+      return truncate(raw, 48);
+    }
+  }
   if (payload.protocol === "grpc") {
     const grpc = payload.grpc || {};
     if (grpc.service && grpc.method) return `${grpc.service}/${grpc.method}`;
@@ -1772,6 +2162,8 @@ export const ERROR_HINT_KEYS = {
   connection: "hintConnect",
   auth: "hintAuth",
   proto: "hintProto",
+  // WebSocket 协议层面的拒绝/违例（非 101、帧非法、消息超限），与 .proto 编译失败区分开。
+  protocol: "hintProtocol",
   // 下载专用的分类：非 2xx 由 download/start 直接 reject，响应体没有保存。
   status: "hintStatus",
   // 重定向次数超过上限：不是网络故障，提示要指向"调高上限或关掉跟随"。

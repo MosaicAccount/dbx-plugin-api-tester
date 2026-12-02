@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	common "github.com/jlian/dbx-plugin-api-tester/internal/values"
 )
 
 func openTestSession(t *testing.T, manager *StreamManager, method string) *OpenStreamResult {
@@ -130,6 +132,48 @@ func TestStreamSessionServerStreaming(t *testing.T) {
 	if _, halfErr := manager.HalfClose(HalfCloseStreamParams{StreamID: result.StreamID, WaitMs: 5000}); halfErr == nil {
 		t.Fatal("server-streaming methods are half-closed when the stream opens")
 	}
+}
+
+// TestStreamSessionCapturesMetadata 验证流式会话能带回响应 header 与 trailer。
+//
+// 流式调用没有"一次返回"的时机：header 在 RecvMsg 之前、trailer 在流结束之后
+// 才可读，所以两者都在终态随 wait 返回。界面「响应元数据」页依赖它们。
+func TestStreamSessionCapturesMetadata(t *testing.T) {
+	manager := NewStreamManager()
+	defer manager.CloseAll()
+
+	target := startStreamingServer(t)
+	result, pluginError := manager.Open(context.Background(), OpenStreamParams{
+		TargetParams: TargetParams{Target: target, TimeoutMs: 5000},
+		Service:      streamingService,
+		Method:       "StreamingOutputCall",
+		Message:      json.RawMessage(`{"response_parameters":[{"size":3}]}`),
+	})
+	if pluginError != nil {
+		t.Fatalf("open: %v", pluginError)
+	}
+
+	final, _ := collectUntilEnded(t, sessionOf(t, manager, result.StreamID), &WaitStreamResult{})
+	if final.Status == nil || final.Status.Code != 0 {
+		t.Fatalf("expected OK status, got %+v", final.Status)
+	}
+
+	if got := metadataValue(final.Metadata, "x-stream-header"); got != "header-value" {
+		t.Fatalf("header x-stream-header = %q, want header-value (all=%v)", got, final.Metadata)
+	}
+	if got := metadataValue(final.Trailers, "x-stream-trailer"); got != "trailer-value" {
+		t.Fatalf("trailer x-stream-trailer = %q, want trailer-value (all=%v)", got, final.Trailers)
+	}
+}
+
+// metadataValue 从 KeyValue 列表里取第一个匹配的值。
+func metadataValue(entries []common.KeyValue, name string) string {
+	for _, entry := range entries {
+		if entry.Name == name {
+			return entry.Value
+		}
+	}
+	return ""
 }
 
 func TestStreamSessionBidiEcho(t *testing.T) {

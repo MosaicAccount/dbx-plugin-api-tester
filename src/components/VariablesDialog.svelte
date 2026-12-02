@@ -11,6 +11,7 @@
    * 纯展示状态。环境与变量都是即时保存的。
    */
   import { untrack } from "svelte";
+  import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import * as host from "../lib/host.js";
   import {
@@ -481,7 +482,10 @@
       <div class="vars-actions-group vars-io">
         <!-- 导入与导出分组，按钮文案也带动词：只排格式名时，用户会以为它们都是导入入口。 -->
         <div class="vars-io-section" role="group" aria-label={t("importLabel")}>
-          <button class="btn btn-ghost btn-sm" type="button" onclick={onImport}>{t("importEnvironmentFile")}</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick={onImport}>
+            <Icon name="import" />
+            {t("importEnvironmentFile")}
+          </button>
         </div>
         <span class="vars-io-divider" aria-hidden="true"></span>
         <div class="vars-io-section" role="group" aria-label={t("exportLabel")}>
@@ -489,14 +493,21 @@
             <input type="checkbox" bind:checked={includeSecrets} />
             <span>{t("includeSecrets")}</span>
           </label>
-          <button class="btn btn-ghost btn-sm" type="button" onclick={() => onExport("postman")}
-            >{t("exportPostmanEnvironment")}</button
-          >
-          <button class="btn btn-ghost btn-sm" type="button" onclick={() => onExport("dotenv")}>{t("exportDotEnv")}</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick={() => onExport("postman")}>
+            <Icon name="export" />
+            {t("exportPostmanEnvironment")}
+          </button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick={() => onExport("dotenv")}>
+            <Icon name="export" />
+            {t("exportDotEnv")}
+          </button>
         </div>
       </div>
       <div class="vars-actions-group">
-        <button class="btn btn-ghost" type="button" onclick={close}>{t("close")}</button>
+        <button class="btn btn-ghost" type="button" onclick={close}>
+          <Icon name="cancel" />
+          {t("close")}
+        </button>
         <button
           class="btn btn-primary"
           type="button"
@@ -504,6 +515,7 @@
           title={currentEnv ? t("applyEnvironment", { name: currentEnv.name }) : t("globalsAlwaysApplied")}
           onclick={onApplyCurrent}
         >
+          <Icon name="check" />
           {alreadyApplied ? t("applied") : t("apply")}
         </button>
       </div>

@@ -16,6 +16,7 @@
     buildCollectionExport,
     cancelImportPreview,
     clearHistory,
+    connectWs,
     createFolder,
     deleteFolder,
     deleteSaved,
@@ -36,10 +37,13 @@
     refreshTranslator,
     removeGrpcProtoFile,
     saveCurrent,
+    savedQuery,
     sendHttp,
+    sendWsMessage,
     setActiveEnvironment,
     setHistoryRatio,
     setProtocol,
+    setSavedQuery,
     setSplit,
     showToast,
     state as appState,
@@ -50,6 +54,7 @@
   } from "./lib/store.js";
   import {
     COLLECTION_FILE_LIMIT,
+    PROTOCOLS,
     SAVE_AS_SHORTCUT,
     SAVE_SHORTCUT,
     collectFolders,
@@ -59,9 +64,12 @@
     methodTokenIssue,
     normalizeMethod,
     normalizeFolder,
+    protocolLabel,
+    protocolTabLabel,
     protocolTone,
     resolveGrpcTemplates,
     resolveHttpTemplates,
+    resolveWsTemplates,
     shouldShowMethod,
     suggestName,
     toSnapshot,
@@ -72,11 +80,14 @@
   import HttpPanel from "./components/HttpPanel.svelte";
   import GrpcRequestHead from "./components/GrpcRequestHead.svelte";
   import GrpcPanel from "./components/GrpcPanel.svelte";
+  import WsRequestHead from "./components/WsRequestHead.svelte";
+  import WsPanel from "./components/WsPanel.svelte";
   import ResponsePanel from "./components/ResponsePanel.svelte";
   import VariablesDialog from "./components/VariablesDialog.svelte";
   import ImportDialog from "./components/ImportDialog.svelte";
   import ExportDialog from "./components/ExportDialog.svelte";
   import SelectMenu from "./components/SelectMenu.svelte";
+  import Icon from "./components/Icon.svelte";
   import Modal from "./components/Modal.svelte";
 
   const t = $derived($tStore);
@@ -139,7 +150,9 @@
     const resolved =
       s.protocol === "grpc"
         ? resolveGrpcTemplates(s.grpc, s.variables)
-        : resolveHttpTemplates(s.http, s.variables);
+        : s.protocol === "ws"
+          ? resolveWsTemplates(s.ws, s.variables)
+          : resolveHttpTemplates(s.http, s.variables);
     return resolved.missing;
   });
 
@@ -151,8 +164,10 @@
     locale.set(detectLocale());
 
     void initialize().then(() => {
-      refreshTranslator();
+      // 先落语言再刷新翻译器：`initialize()` 期间宿主可能已经换过语言，
+      // 顺序反过来会让状态层拿着旧语言的 t，清空提示之类的 store 文案就停在上一档。
       locale.set(detectLocale());
+      refreshTranslator();
     });
 
     const onEnv = (event) => {
@@ -278,6 +293,7 @@
       inputLabel: t("newFolderLabel"),
       placeholder: t("folderNamePlaceholder"),
       confirmLabel: t("create"),
+      confirmIcon: "plus",
       validate: (value) => (value.name ? "" : t("needFolderName")),
       parent: normalizeFolder(parent),
     };
@@ -297,6 +313,7 @@
       inputValue: $appState.http.method,
       placeholder: t("customMethodPlaceholder"),
       confirmLabel: t("apply"),
+      confirmIcon: "check",
       validate: (value) => {
         const issue = methodTokenIssue(value.name);
         if (issue === "empty") return t("needHttpMethod");
@@ -362,6 +379,7 @@
       folderValue: s.activeFolder || "",
       folders: listFolders(),
       confirmLabel: t("save"),
+      confirmIcon: "save",
       validate: (value, context) => {
         if (!value.name) return t("needName");
         if (context.creatingFolder && !value.folder) return t("needFolderName");
@@ -378,6 +396,7 @@
       title: t("deleteTitle"),
       message: t("deleteMessage", { name: entry?.name || t("untitled") }),
       confirmLabel: t("delete"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -390,6 +409,7 @@
       title: t("deleteFolderTitle"),
       message: t("deleteFolderMessage", { name: path, requests: stats.requests, folders: stats.folders }),
       confirmLabel: t("delete"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -407,6 +427,7 @@
       title: t("protoRemoveTitle"),
       message: t("protoRemoveMessage", { name, files: dependents.join(t("listSeparator")) }),
       confirmLabel: t("delete"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -418,6 +439,7 @@
       title: t("clearHistoryTitle"),
       message: t("clearHistoryMessage"),
       confirmLabel: t("clear"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -666,6 +688,12 @@
     };
   });
 
+  // 搜索结果依赖已保存的接口；接口被删光后输入框随之隐藏，搜索词也要清掉，
+  // 否则之后新保存的接口会莫名其妙被旧条件过滤。
+  $effect(() => {
+    if ($appState.savedIndex.length === 0 && $savedQuery) setSavedQuery("");
+  });
+
   function onKeydown(event) {
     if (event.key === "Escape") {
       if (!sideMenu) return;
@@ -686,7 +714,11 @@
     if (key === "enter") {
       event.preventDefault();
       if ($appState.protocol === "http") void sendHttp();
-      else void invokeGrpc();
+      else if ($appState.protocol === "ws") {
+        // 未连接时直接连接：与 HTTP「没发出去就发」的心智保持一致。
+        if ($appState.stream.state === "open") void sendWsMessage();
+        else if ($appState.stream.state !== "connecting" && $appState.stream.state !== "closing") void connectWs();
+      } else void invokeGrpc();
     }
   }
 </script>
@@ -749,7 +781,49 @@
           </button>
         </span>
       </div>
-      <div class="side-list" bind:this={savedListEl}>
+      {#if $appState.savedIndex.length > 0}
+        <div class="side-search" role="search">
+          <span class="side-search-icon" aria-hidden="true">
+            <svg viewBox="0 0 14 14" width="12" height="12" fill="none"
+              ><circle cx="6.2" cy="6.2" r="4" stroke="currentColor" stroke-width="1.5" /><path
+                d="M9.2 9.2L12.2 12.2"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              /></svg
+            >
+          </span>
+          <input
+            class="side-search-input"
+            type="search"
+            value={$savedQuery}
+            placeholder={t("searchSavedPlaceholder")}
+            aria-label={t("searchSavedPlaceholder")}
+            oninput={(event) => setSavedQuery(event.currentTarget.value)}
+            onkeydown={(event) => {
+              // Esc 清空搜索；没有搜索词时留给全局快捷键处理。
+              if (event.key !== "Escape" || !$savedQuery) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setSavedQuery("");
+            }}
+          />
+          {#if $savedQuery}
+            <button
+              class="icon-btn side-search-clear"
+              type="button"
+              title={t("searchSavedClear")}
+              aria-label={t("searchSavedClear")}
+              onclick={() => setSavedQuery("")}
+            >
+              <svg viewBox="0 0 13 13" width="12" height="12" fill="none" aria-hidden="true"
+                ><path d="M3.2 3.2l6.6 6.6M9.8 3.2l-6.6 6.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg
+              >
+            </button>
+          {/if}
+        </div>
+      {/if}
+      <div class="side-list" class:is-searching={$savedQuery.trim().length > 0} bind:this={savedListEl}>
         <SavedTree
           {t}
           savedIndex={$appState.savedIndex}
@@ -829,7 +903,7 @@
     <main class="main">
       <header class="topbar">
         <div class="segmented" role="tablist">
-          {#each ["http", "grpc"] as protocol (protocol)}
+          {#each PROTOCOLS as protocol (protocol)}
             <button
               class="seg-btn"
               class:is-active={$appState.protocol === protocol}
@@ -838,7 +912,7 @@
               aria-selected={$appState.protocol === protocol}
               onclick={() => setProtocol(protocol)}
             >
-              {protocol === "http" ? "HTTP" : "gRPC"}
+              {protocolTabLabel(protocol)}
             </button>
           {/each}
         </div>
@@ -867,14 +941,20 @@
             class="btn btn-ghost btn-sm"
             type="button"
             title={t("saveAsHint", { shortcut: SAVE_AS_SHORTCUT })}
-            onclick={() => save(true)}>{t("saveAs")}</button
+            onclick={() => save(true)}
           >
+            <Icon name="copy" />
+            {t("saveAs")}
+          </button>
           <button
             class="btn btn-secondary btn-sm"
             type="button"
             title={t("saveHint", { shortcut: SAVE_SHORTCUT })}
-            onclick={() => save(false)}>{t("save")}</button
+            onclick={() => save(false)}
           >
+            <Icon name="save" />
+            {t("save")}
+          </button>
         </div>
       </header>
 
@@ -885,10 +965,13 @@
             {t}
             http={$appState.http}
             sending={$appState.sending}
+            streamActive={Boolean($appState.stream.id)}
             canceling={$appState.canceling}
             download={$appState.download}
             oncustommethod={askCustomMethod}
           />
+        {:else if $appState.protocol === "ws"}
+          <WsRequestHead {t} ws={$appState.ws} stream={$appState.stream} />
         {:else}
           <GrpcRequestHead
             {t}
@@ -910,6 +993,13 @@
               http={$appState.http}
               defaultTimeout={$appState.settings.httpTimeoutMs}
               bodyIssue={$appState.bodyIssue}
+            />
+          {:else if $appState.protocol === "ws"}
+            <WsPanel
+              {t}
+              ws={$appState.ws}
+              stream={$appState.stream}
+              defaultTimeout={$appState.settings.httpTimeoutMs}
             />
           {:else}
             <GrpcPanel
@@ -1035,6 +1125,7 @@
     folderValue={dialog.folderValue || ""}
     folders={dialog.folders || []}
     confirmLabel={dialog.confirmLabel || ""}
+    confirmIcon={dialog.confirmIcon || "check"}
     danger={Boolean(dialog.danger)}
     validate={dialog.validate || null}
     onresolve={onDialogResolve}
@@ -1086,7 +1177,7 @@
       <span class="drag-ghost-name">{dragState.name}</span>
     {:else}
       <span class="proto-badge is-{protocolTone(dragState.item.protocol)}"
-        >{dragState.item.protocol === "grpc" ? "GRPC" : "HTTP"}</span
+        >{protocolLabel(dragState.item.protocol)}</span
       >
       {#if shouldShowMethod(dragState.item)}
         <span class="method-tag is-{methodTone(entryMethod(dragState.item))}">{entryMethod(dragState.item)}</span>

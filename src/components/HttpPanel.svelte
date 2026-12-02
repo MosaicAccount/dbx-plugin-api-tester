@@ -5,6 +5,7 @@
    * 方法 / URL 那一行在 HttpRequestBar 里，占满整行；这里只负责
    * 参数 / 请求头 / 请求体 / 选项四个 tab 的内容。
    */
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
   import KVEditor from "./KVEditor.svelte";
   import FormEditor from "./FormEditor.svelte";
@@ -104,7 +105,10 @@
     <div class="tab-panel is-active">
       <KVEditor t={t} scope="http" listName="params" rows={http.params} namePlaceholder={t("key")} valuePlaceholder={t("value")} />
       <div class="panel-row">
-        <button class="btn btn-ghost btn-sm" type="button" onclick={() => patchHttp({ params: [...http.params, blankKV()] })}>{t("addParam")}</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick={() => patchHttp({ params: [...http.params, blankKV()] })}>
+          <Icon name="plus" />
+          {t("addParam")}
+        </button>
       </div>
       <div class="effective-url">
         <span class="effective-label">{t("effectiveUrl")}</span>
@@ -115,7 +119,10 @@
     <div class="tab-panel is-active">
       <KVEditor t={t} scope="http" listName="headers" rows={http.headers} namePlaceholder={t("key")} valuePlaceholder={t("value")} />
       <div class="panel-row">
-        <button class="btn btn-ghost btn-sm" type="button" onclick={() => patchHttp({ headers: [...http.headers, blankKV()] })}>{t("addHeader")}</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick={() => patchHttp({ headers: [...http.headers, blankKV()] })}>
+          <Icon name="plus" />
+          {t("addHeader")}
+        </button>
       </div>
     </div>
   {:else if tab === "body"}
@@ -134,11 +141,13 @@
         <span class="grow"></span>
         {#if bodySpec.editor === "kv" || bodySpec.editor === "multipart"}
           <button class="btn btn-ghost btn-sm" type="button" onclick={() => addFormRow("text")}>
+            <Icon name="plus" />
             {t("formAddRow")}
           </button>
         {/if}
         {#if bodyType === "json"}
           <button class="btn btn-ghost btn-sm" type="button" onclick={formatBody}>
+            <Icon name="format" />
             {t("format")}
           </button>
         {/if}
@@ -160,10 +169,14 @@
             <span class="grow"></span>
             {#if bodyType === "json"}
               <button class="btn btn-ghost btn-sm" type="button" onclick={() => void sendHttp({ force: true })}>
+                <Icon name="send" />
                 {t("sendAnyway")}
               </button>
             {/if}
-            <button class="btn btn-ghost btn-sm" type="button" onclick={clearBodyIssue}>{t("dismiss")}</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick={clearBodyIssue}>
+              <Icon name="cancel" />
+              {t("dismiss")}
+            </button>
           </div>
         {/if}
         <CodeEditor
@@ -195,6 +208,8 @@
           <button class="link-btn field-action" type="button" onclick={() => patchHttp({ timeoutMs: defaultTimeout })}>
             {t("useDefaultTimeout", { value: defaultTimeout })}
           </button>
+          <!-- 普通响应按整请求计时；事件流只按握手计时，差别必须在输入处说清楚。 -->
+          <p class="hint">{t("timeoutHintEventStream")}</p>
         </div>
         <label class="check">
           <input

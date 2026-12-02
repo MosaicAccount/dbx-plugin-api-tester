@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
 	"github.com/jlian/dbx-plugin-api-tester/internal/httptool"
+	"github.com/jlian/dbx-plugin-api-tester/internal/ssetool"
 )
 
 func TestPingReportsIdentityAndMethods(t *testing.T) {
@@ -27,8 +29,8 @@ func TestPingReportsIdentityAndMethods(t *testing.T) {
 	if !ping.OK || ping.ID != "com.jlian.apitester" || ping.Version != "0.0.1" {
 		t.Fatalf("unexpected ping payload: %+v", ping)
 	}
-	if len(ping.Methods) != 18 {
-		t.Fatalf("expected 18 methods, got %v", ping.Methods)
+	if len(ping.Methods) != 24 {
+		t.Fatalf("expected 24 methods, got %v", ping.Methods)
 	}
 }
 
@@ -66,6 +68,10 @@ func TestMalformedParamsReturnsInvalidParams(t *testing.T) {
 		MethodGRPCStreamWait,
 		MethodGRPCStreamHalfClose,
 		MethodGRPCStreamClose,
+		MethodWSOpen,
+		MethodWSSend,
+		MethodWSWait,
+		MethodWSClose,
 	} {
 		_, err := handler.Dispatch(method, json.RawMessage(`{"timeoutMs":"not-a-number"}`))
 		if err == nil {
@@ -165,8 +171,8 @@ func TestStagedUploadFlow(t *testing.T) {
 	if sendError != nil {
 		t.Fatalf("send failed: %v", sendError)
 	}
-	if result.(*httptool.SendResult).BodyText != "upload:note.txt=hello" {
-		t.Fatalf("unexpected echo: %q", result.(*httptool.SendResult).BodyText)
+	if result.(*HTTPSendResult).BodyText != "upload:note.txt=hello" {
+		t.Fatalf("unexpected echo: %q", result.(*HTTPSendResult).BodyText)
 	}
 	// 发送只读取暂存文件；同一个 uploadId 必须能继续复用（用户改完 URL/header 再发）。
 	if _, statError := handler.uploads.Stat(uploadID); statError != nil {
@@ -176,8 +182,8 @@ func TestStagedUploadFlow(t *testing.T) {
 	if againError != nil {
 		t.Fatalf("second send failed: %v", againError)
 	}
-	if again.(*httptool.SendResult).BodyText != "upload:note.txt=hello" {
-		t.Fatalf("unexpected second echo: %q", again.(*httptool.SendResult).BodyText)
+	if again.(*HTTPSendResult).BodyText != "upload:note.txt=hello" {
+		t.Fatalf("unexpected second echo: %q", again.(*HTTPSendResult).BodyText)
 	}
 }
 
@@ -421,7 +427,7 @@ func TestHTTPSendPassesTraceAndConnectThrough(t *testing.T) {
 		if failure != nil {
 			t.Fatalf("%s: unexpected error: %v", method, failure)
 		}
-		send, ok := result.(*httptool.SendResult)
+		send, ok := result.(*HTTPSendResult)
 		if !ok {
 			t.Fatalf("%s: unexpected result type %T", method, result)
 		}
@@ -434,5 +440,258 @@ func TestHTTPSendPassesTraceAndConnectThrough(t *testing.T) {
 		if got, want := <-seen, method+" /m"; got != want {
 			t.Fatalf("server saw %q, want %q", got, want)
 		}
+	}
+}
+
+// 事件流由 http/send 自动识别：响应头是 text/event-stream 时返回 stream，
+// 后续用 sse/stream/wait 增量取事件。
+func TestHTTPSendDetectsEventStream(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: greeting\nid: 9\ndata: hi\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	defer server.Close()
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	params, err := json.Marshal(map[string]any{"url": server.URL, "timeoutMs": 5000})
+	if err != nil {
+		t.Fatalf("cannot marshal params: %v", err)
+	}
+	opened, pluginError := handler.Dispatch(MethodHTTPSend, params)
+	if pluginError != nil {
+		t.Fatalf("http send failed: %s", pluginError.Message)
+	}
+	sent, ok := opened.(*HTTPSendResult)
+	if !ok || sent.Stream == nil || sent.Stream.StreamID == "" {
+		t.Fatalf("expected a stream result, got %#v", opened)
+	}
+	if sent.Status != http.StatusOK || sent.BodyKind != "stream" {
+		t.Fatalf("unexpected meta %#v", sent.SendResult)
+	}
+	if sent.Stream.Kind != "sse" {
+		t.Fatalf("unexpected stream kind %q", sent.Stream.Kind)
+	}
+
+	var ended *ssetool.WaitResult
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		rawWait, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID, "waitMs": 5000})
+		waited, pluginError := handler.Dispatch(MethodSSEStreamWait, rawWait)
+		if pluginError != nil {
+			t.Fatalf("sse wait failed: %s", pluginError.Message)
+		}
+		batch := waited.(*ssetool.WaitResult)
+		if batch.Ended {
+			ended = batch
+			break
+		}
+	}
+	if ended == nil || ended.Reason != ssetool.ReasonEOF {
+		t.Fatalf("unexpected end %#v", ended)
+	}
+
+	rawClose, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID})
+	if _, pluginError := handler.Dispatch(MethodSSEStreamClose, rawClose); pluginError != nil {
+		t.Fatalf("sse close failed: %s", pluginError.Message)
+	}
+}
+
+// 非事件流仍然是原来的 http/send：一次读完，返回正文。
+func TestHTTPSendBuffersPlainResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"token expired"}`)
+	}))
+	defer server.Close()
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	params, _ := json.Marshal(map[string]any{"url": server.URL, "timeoutMs": 5000})
+	result, pluginError := handler.Dispatch(MethodHTTPSend, params)
+	if pluginError != nil {
+		t.Fatalf("http send failed: %s", pluginError.Message)
+	}
+	sent, ok := result.(*HTTPSendResult)
+	if !ok {
+		t.Fatalf("unexpected result type %T", result)
+	}
+	if sent.Stream != nil {
+		t.Fatalf("plain response must not create a stream: %#v", sent.Stream)
+	}
+	if sent.Status != http.StatusUnauthorized || !strings.Contains(sent.BodyText, "token expired") {
+		t.Fatalf("unexpected response %#v", sent.SendResult)
+	}
+
+	// 前端直接读 data.status / data.bodyText：HTTPSendResult 必须把 SendResult
+	// 的字段展平，而不是多包一层。
+	encoded, marshalError := json.Marshal(sent)
+	if marshalError != nil {
+		t.Fatalf("cannot marshal result: %v", marshalError)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatalf("cannot unmarshal result: %v", err)
+	}
+	if payload["status"] != float64(http.StatusUnauthorized) {
+		t.Fatalf("status is not flattened: %s", encoded)
+	}
+	if _, exists := payload["stream"]; exists {
+		t.Fatalf("plain response must not carry a stream field: %s", encoded)
+	}
+}
+
+// 普通响应的"整请求超时"不能因为改走流式打开而失效：响应头到了之后，
+// 正文读得慢，仍然要按 timeoutMs 报 timeout。
+func TestHTTPSendTimesOutWhileReadingBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+		_, _ = io.WriteString(w, "late body")
+	}))
+	defer server.Close()
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	params, _ := json.Marshal(map[string]any{"url": server.URL, "timeoutMs": 100})
+	_, failure := handler.Dispatch(MethodHTTPSend, params)
+	if failure == nil {
+		t.Fatal("expected a timeout while reading the body")
+	}
+	if failure.Kind != apperr.KindTimeout {
+		t.Fatalf("expected timeout kind, got %q (%s)", failure.Kind, failure.Message)
+	}
+}
+
+// 事件流的寿命不受 timeoutMs 约束：握手超时之后，服务端还可以继续推事件。
+func TestHTTPSendStreamSurvivesHandshakeTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: second\n\n")
+	}))
+	defer server.Close()
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	params, _ := json.Marshal(map[string]any{"url": server.URL, "timeoutMs": 100})
+	opened, pluginError := handler.Dispatch(MethodHTTPSend, params)
+	if pluginError != nil {
+		t.Fatalf("http send failed: %s", pluginError.Message)
+	}
+	sent := opened.(*HTTPSendResult)
+	if sent.Stream == nil {
+		t.Fatalf("expected a stream, got %#v", sent.SendResult)
+	}
+
+	events := 0
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		rawWait, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID, "waitMs": 5000})
+		waited, pluginError := handler.Dispatch(MethodSSEStreamWait, rawWait)
+		if pluginError != nil {
+			t.Fatalf("sse wait failed: %s", pluginError.Message)
+		}
+		batch := waited.(*ssetool.WaitResult)
+		events += len(batch.Events)
+		if batch.Ended {
+			break
+		}
+	}
+	if events != 2 {
+		t.Fatalf("expected both events after the handshake timeout, got %d", events)
+	}
+}
+
+// request/cancel 对已建立的事件流会话必须按"用户主动终止"收尾（P3-2）。
+//
+// 会话接管请求生命周期后，inflight 里已经没有这条请求：只 cancel context 会让
+// 读循环以 read_error 收尾，用户看到的是"读取失败"而不是"已取消"。
+func TestCancelClosesAdoptedEventStream(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		// 保持连接不结束，等用例主动取消。
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	handler := New("com.jlian.apitester", "0.0.1")
+	defer handler.Close()
+
+	params, _ := json.Marshal(map[string]any{
+		"url":       server.URL,
+		"timeoutMs": 5000,
+		"requestId": "req-sse-1",
+	})
+	opened, pluginError := handler.Dispatch(MethodHTTPSend, params)
+	if pluginError != nil {
+		t.Fatalf("http send failed: %s", pluginError.Message)
+	}
+	sent := opened.(*HTTPSendResult)
+	if sent.Stream == nil || sent.Stream.StreamID == "" {
+		t.Fatalf("expected a stream result, got %#v", opened)
+	}
+
+	// 先取走首条事件，确认会话确实在跑。
+	rawWait, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID, "waitMs": 5000})
+	waited, pluginError := handler.Dispatch(MethodSSEStreamWait, rawWait)
+	if pluginError != nil {
+		t.Fatalf("sse wait failed: %s", pluginError.Message)
+	}
+	if batch := waited.(*ssetool.WaitResult); len(batch.Events) == 0 {
+		t.Fatalf("expected the first event, got %#v", batch)
+	}
+
+	rawCancel, _ := json.Marshal(map[string]any{"requestId": "req-sse-1"})
+	canceled, pluginError := handler.Dispatch(MethodRequestCancel, rawCancel)
+	if pluginError != nil {
+		t.Fatalf("cancel failed: %s", pluginError.Message)
+	}
+	if !canceled.(*CancelResult).Canceled {
+		t.Fatal("cancel must report that it closed the session")
+	}
+
+	// 收尾原因必须是 closed，而不是 read_error。
+	var ended *ssetool.WaitResult
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		rawWait, _ := json.Marshal(map[string]any{"streamId": sent.Stream.StreamID, "waitMs": 5000})
+		waited, pluginError := handler.Dispatch(MethodSSEStreamWait, rawWait)
+		if pluginError != nil {
+			// 会话已被 CloseByRequest 从表里摘掉，wait 找不到属正常收尾。
+			break
+		}
+		batch := waited.(*ssetool.WaitResult)
+		if batch.Ended {
+			ended = batch
+			break
+		}
+	}
+	if ended != nil && ended.Reason != ssetool.ReasonClosed {
+		t.Fatalf("expected reason %q, got %q (%s)", ssetool.ReasonClosed, ended.Reason, ended.Message)
 	}
 }

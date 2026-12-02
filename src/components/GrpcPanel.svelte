@@ -8,6 +8,7 @@
   import { tick } from "svelte";
   import KVEditor from "./KVEditor.svelte";
   import CodeEditor from "./CodeEditor.svelte";
+  import Icon from "./Icon.svelte";
   import {
     GRPC_TIMEOUT_DEFAULT,
     STREAM_DURATION_DEFAULT,
@@ -72,7 +73,7 @@
     <span class="grow"></span>
     {#if tab === "message" && multiMessage}
       <button class="btn btn-secondary btn-sm message-add" type="button" disabled={sending} onclick={() => void onAddMessage()}>
-        <span class="plus" aria-hidden="true">+</span>{t("addMessage")}
+        <Icon name="plus" />{t("addMessage")}
       </button>
     {/if}
   </div>
@@ -84,8 +85,11 @@
         <button
           class="btn btn-ghost btn-sm"
           type="button"
-          onclick={() => patchGrpc({ metadata: [...grpc.metadata, blankKV()] })}>{t("addMetadata")}</button
+          onclick={() => patchGrpc({ metadata: [...grpc.metadata, blankKV()] })}
         >
+          <Icon name="plus" />
+          {t("addMetadata")}
+        </button>
       </div>
       <p class="hint">{t("metadataHint")}</p>
     </div>
@@ -102,10 +106,12 @@
               <span class="grow"></span>
               {#if multiMessage && grpc.messages.length > 1}
                 <button class="btn btn-ghost btn-sm" type="button" onclick={() => removeGrpcMessage(index)}>
+                  <Icon name="trash" />
                   {t("removeMessage")}
                 </button>
               {/if}
               <button class="btn btn-ghost btn-sm" type="button" onclick={() => formatGrpcMessage(index)}>
+                <Icon name="format" />
                 {t("format")}
               </button>
               {#if multiMessage}
@@ -116,11 +122,12 @@
                   </span>
                 {/if}
                 <button
-                  class="btn btn-secondary btn-sm"
+                  class="btn btn-primary btn-sm"
                   type="button"
                   disabled={stream?.state !== "open" || Boolean(stream?.busy) || sending}
                   onclick={() => void sendGrpcMessage(index)}
                 >
+                  <Icon name="send" />
                   {t("sendMessage")}
                 </button>
               {/if}
@@ -192,11 +199,6 @@
 <style>
   .grow {
     flex: 1;
-  }
-
-  .plus {
-    font-size: 14px;
-    line-height: 1;
   }
 
   .message-add {

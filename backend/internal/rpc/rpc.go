@@ -11,14 +11,17 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
 	"github.com/jlian/dbx-plugin-api-tester/internal/collection"
 	"github.com/jlian/dbx-plugin-api-tester/internal/grpctool"
 	"github.com/jlian/dbx-plugin-api-tester/internal/httptool"
 	"github.com/jlian/dbx-plugin-api-tester/internal/inflight"
+	"github.com/jlian/dbx-plugin-api-tester/internal/ssetool"
 	"github.com/jlian/dbx-plugin-api-tester/internal/uploads"
 	"github.com/jlian/dbx-plugin-api-tester/internal/values"
+	"github.com/jlian/dbx-plugin-api-tester/internal/wstool"
 )
 
 // 全部对外方法名。前端 src/lib/store.js 里 invoke 的第一个参数与之对应。
@@ -45,6 +48,18 @@ const (
 	MethodGRPCStreamHalfClose = "grpc/stream/halfClose"
 	MethodGRPCStreamClose     = "grpc/stream/close"
 
+	// 事件流由 http/send 自动识别：拿到响应头后如果是 text/event-stream，
+	// 交给会话表并用下面的 wait/close 增量收发。没有单独的"打开 SSE"方法。
+	MethodSSEStreamWait  = "sse/stream/wait"
+	MethodSSEStreamClose = "sse/stream/close"
+
+	// WebSocket 没有"发出去再看响应"的模型：连接本身就是会话，所以是独立的
+	// 四个方法（open / send / wait / close），而不是挂在 http/send 上自动识别。
+	MethodWSOpen  = "ws/open"
+	MethodWSSend  = "ws/send"
+	MethodWSWait  = "ws/wait"
+	MethodWSClose = "ws/close"
+
 	// 集合文件解析 / 生成：OpenAPI、Swagger 与 Postman 的 YAML/JSON 解析留在 Go，
 	// UI 只拿规范化后的导入计划做预览，再把用户确认的结果写进存储。
 	MethodCollectionParse = "collection/parse"
@@ -70,9 +85,29 @@ func Methods() []string {
 		MethodGRPCStreamWait,
 		MethodGRPCStreamHalfClose,
 		MethodGRPCStreamClose,
+		MethodSSEStreamWait,
+		MethodSSEStreamClose,
+		MethodWSOpen,
+		MethodWSSend,
+		MethodWSWait,
+		MethodWSClose,
 		MethodCollectionParse,
 		MethodCollectionBuild,
 	}
+}
+
+// StreamInfo 说明这次响应是事件流，后续用 sse/stream/wait 取增量事件。
+type StreamInfo struct {
+	StreamID string `json:"streamId"`
+	// Kind 预留给将来可能出现的事件流变体；当前只有 sse。
+	Kind string `json:"kind"`
+}
+
+// HTTPSendResult 是 http/send 的返回：普通响应直接展开 SendResult 的字段，
+// 事件流额外带一个 stream。前端按有没有 stream 决定进时间线还是一次性响应。
+type HTTPSendResult struct {
+	*httptool.SendResult
+	Stream *StreamInfo `json:"stream,omitempty"`
 }
 
 // CollectionParseResult 是 collection/parse 的返回结构。
@@ -123,6 +158,8 @@ type Handler struct {
 	version   string
 	inflight  *inflight.Registry
 	streams   *grpctool.StreamManager
+	sse       *ssetool.Manager
+	ws        *wstool.Manager
 	uploads   *uploads.Store
 	downloads *httptool.DownloadManager
 }
@@ -136,6 +173,8 @@ func New(id, version string) *Handler {
 		version:   version,
 		inflight:  inflight.New(),
 		streams:   grpctool.NewStreamManager(),
+		sse:       ssetool.NewManager(),
+		ws:        wstool.NewManager(),
 		uploads:   uploadStore,
 		downloads: httptool.NewDownloadManager(uploadStore),
 	}
@@ -145,6 +184,12 @@ func New(id, version string) *Handler {
 func (h *Handler) Close() {
 	if h.streams != nil {
 		h.streams.CloseAll()
+	}
+	if h.sse != nil {
+		h.sse.CloseAll()
+	}
+	if h.ws != nil {
+		h.ws.CloseAll()
 	}
 	if h.uploads != nil {
 		h.uploads.Close()
@@ -163,7 +208,9 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 	case MethodHTTPSend:
 		var request struct {
 			httptool.SendParams
-			RequestID string `json:"requestId"`
+			RequestID     string `json:"requestId"`
+			IdleTimeoutMs int    `json:"idleTimeoutMs"`
+			MaxDurationMs int    `json:"maxDurationMs"`
 		}
 		if err := decode(params, &request); err != nil {
 			return nil, err
@@ -172,8 +219,60 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 		if failure != nil {
 			return nil, failure
 		}
-		defer release()
-		return httptool.SendWithUploads(ctx, request.SendParams, h.uploads)
+		// 事件流的请求 context 必须活过这一次 http/send：会话接管后由它负责
+		// 取消与注销。这里用一个标记把 release 的所有权转交出去。
+		released := false
+		defer func() {
+			if !released {
+				release()
+			}
+		}()
+
+		// 先拿到响应头再决定怎么消费：事件流按会话持续读，其余一次读完。
+		// 判定必须放在这里——发送前没有任何可靠信号能说明服务端会回事件流。
+		streamCtx, cancelStream := context.WithCancelCause(ctx)
+		stream, failure := httptool.OpenStream(streamCtx, request.SendParams, h.uploads)
+		if failure != nil {
+			cancelStream(nil)
+			return nil, failure
+		}
+
+		if ssetool.IsEventStream(stream) {
+			adopted, failure := h.sse.Adopt(stream, func() {
+				cancelStream(nil)
+				release()
+			}, ssetool.AdoptParams{
+				IdleTimeoutMs: request.IdleTimeoutMs,
+				MaxDurationMs: request.MaxDurationMs,
+				RequestID:     request.RequestID,
+			})
+			if failure != nil {
+				_ = stream.Close()
+				cancelStream(nil)
+				return nil, failure
+			}
+			// 会话接管了请求生命周期；release 由会话关闭时调用。
+			released = true
+			return &HTTPSendResult{
+				SendResult: stream.Meta(),
+				Stream:     &StreamInfo{StreamID: adopted.StreamID, Kind: "sse"},
+			}, nil
+		}
+
+		// 普通响应沿用"整请求超时"，但要把握手已经花掉的时间扣掉。
+		remaining := request.SendParams.Timeout() - stream.Elapsed
+		if remaining < time.Millisecond {
+			remaining = time.Millisecond
+		}
+		timer := time.AfterFunc(remaining, func() { cancelStream(context.DeadlineExceeded) })
+		result, failure := stream.Collect(streamCtx, request.SendParams.MaxBodyBytes)
+		timer.Stop()
+		_ = stream.Close()
+		cancelStream(nil)
+		if failure != nil {
+			return nil, failure
+		}
+		return &HTTPSendResult{SendResult: result}, nil
 
 	case MethodUploadBegin:
 		var request struct {
@@ -253,7 +352,15 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 		if id == "" {
 			return nil, apperr.Invalid("requestId is required")
 		}
-		return &CancelResult{Canceled: h.inflight.Cancel(id)}, nil
+		// 会话接管请求生命周期后，inflight 里已经没有这条请求了：只 cancel
+		// context 会让 SSE 读循环以 read_error 收尾、对已建立的 WS 完全无效。
+		// 先按 requestId 找到会话并按"用户主动终止"收尾，再兜底取消还在飞的请求。
+		closed := h.sse.CloseByRequest(id)
+		if h.ws.CloseByRequest(id) {
+			closed = true
+		}
+		canceled := h.inflight.Cancel(id)
+		return &CancelResult{Canceled: canceled || closed}, nil
 
 	case MethodGRPCServices:
 		var request struct {
@@ -327,6 +434,73 @@ func (h *Handler) Dispatch(method string, params json.RawMessage) (any, *apperr.
 			return nil, err
 		}
 		return h.streams.HalfClose(request)
+
+	case MethodSSEStreamWait:
+		var request ssetool.WaitParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		return h.sse.Wait(request)
+
+	case MethodSSEStreamClose:
+		var request ssetool.CloseParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		if err := h.sse.Close(request); err != nil {
+			return nil, err
+		}
+		return struct{}{}, nil
+
+	case MethodWSOpen:
+		// requestId 由 OpenParams 自己解码：外层再声明一次同名字段会遮蔽内嵌
+		// 结构体的那个，导致会话拿到的 requestID 永远是空串。
+		var request wstool.OpenParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		ctx, release, failure := h.begin(request.RequestID)
+		if failure != nil {
+			return nil, failure
+		}
+		// 握手成功后连接不能挂在请求 context 上：handler 返回时 release 会 cancel
+		// 它，把刚建立的连接一起带走。这里把 release 的所有权交给会话。
+		adopted := false
+		defer func() {
+			if !adopted {
+				release()
+			}
+		}()
+		result, failure := h.ws.Open(ctx, request, release)
+		if failure != nil {
+			return nil, failure
+		}
+		adopted = true
+		return result, nil
+
+	case MethodWSSend:
+		var request wstool.SendParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		return h.ws.Send(request)
+
+	case MethodWSWait:
+		var request wstool.WaitParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		return h.ws.Wait(request)
+
+	case MethodWSClose:
+		var request wstool.CloseParams
+		if err := decode(params, &request); err != nil {
+			return nil, err
+		}
+		if failure := h.ws.Close(request); failure != nil {
+			return nil, failure
+		}
+		return struct{}{}, nil
 
 	case MethodCollectionParse:
 		var request struct {
