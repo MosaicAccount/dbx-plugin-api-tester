@@ -12,6 +12,7 @@ import (
 
 	"google.golang.org/grpc"
 	testpb "google.golang.org/grpc/interop/grpc_testing"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 )
 
@@ -45,10 +46,15 @@ func (s *streamingServer) StreamingInputCall(
 
 // StreamingOutputCall 按 response_parameters 里每项的 size 依次推送响应。
 // 会话层用它验证"服务端流可以持续推送、由用户终止"。
+//
+// 同时写一组 header 与 trailer：流式会话的元数据采集靠它们验证，
+// 没有 SetHeader / SetTrailer 就测不到这条路径。
 func (s *streamingServer) StreamingOutputCall(
 	request *testpb.StreamingOutputCallRequest,
 	stream grpc.ServerStreamingServer[testpb.StreamingOutputCallResponse],
 ) error {
+	_ = stream.SetHeader(metadata.Pairs("x-stream-header", "header-value"))
+	stream.SetTrailer(metadata.Pairs("x-stream-trailer", "trailer-value"))
 	for _, parameter := range request.GetResponseParameters() {
 		payload := &testpb.Payload{Body: make([]byte, parameter.GetSize())}
 		if err := stream.Send(&testpb.StreamingOutputCallResponse{Payload: payload}); err != nil {

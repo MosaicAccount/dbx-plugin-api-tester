@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jlian/dbx-plugin-api-tester/internal/apperr"
+	common "github.com/jlian/dbx-plugin-api-tester/internal/values"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
@@ -119,6 +120,14 @@ type WaitStreamResult struct {
 	TimedOut bool            `json:"timedOut"`
 	Dropped  int             `json:"dropped"`
 	Status   *StatusInfo     `json:"status,omitempty"`
+	// Metadata / Trailers 是响应 header 与 trailer。
+	//
+	// 流式会话不像一元调用那样有"一次返回"的时机，header 在 RecvMsg 之前、
+	// trailer 在流结束之后才拿得到，所以统一在会话结束时抓一次，随终态一起
+	// 返回。界面「响应元数据」页靠它们展示，否则流式调用永远看不到服务端
+	// 回了哪些 header/trailer。
+	Metadata []common.KeyValue `json:"metadata,omitempty"`
+	Trailers []common.KeyValue `json:"trailers,omitempty"`
 }
 
 // StreamManager 保存所有活跃的会话。
@@ -473,6 +482,10 @@ type streamSession struct {
 	inSeq   int
 	started time.Time
 	endedAt time.Time
+	// header / trailer 在会话结束时抓一次：header 要在第一次 RecvMsg 之前取，
+	// trailer 要等流真正结束，两者都没有"随时可取"的时机。
+	header  []common.KeyValue
+	trailer []common.KeyValue
 
 	lastActive  time.Time
 	idleTimeout time.Duration
@@ -483,6 +496,9 @@ type streamSession struct {
 }
 
 func (s *streamSession) receive() {
+	// Header 必须在第一次 RecvMsg 之前取：RecvMsg 返回后 header 已经就绪，
+	// 但那时再取就晚了——服务端可能已经结束，连接也可能被回收。
+	s.captureHeader()
 	for {
 		message := dynamicpb.NewMessage(s.method.Output())
 		if err := s.stream.RecvMsg(message); err != nil {
@@ -580,6 +596,8 @@ func (s *streamSession) collect() *WaitStreamResult {
 	ended := s.state == streamStateEnded
 	inSeq := s.inSeq
 	status := s.status
+	header := s.header
+	trailer := s.trailer
 	s.mu.Unlock()
 
 	if ended && !s.queue.isEmpty() {
@@ -594,6 +612,9 @@ func (s *streamSession) collect() *WaitStreamResult {
 	}
 	if ended {
 		result.Status = &status
+		// 元数据只在终态返回：中途返回会让界面反复刷新同一张表。
+		result.Metadata = header
+		result.Trailers = trailer
 	}
 	return result
 }
@@ -637,7 +658,30 @@ func (s *streamSession) finish(err error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		statusInfo = StatusInfoFromError(err)
 	}
+	// Trailer 只有流真正结束（RecvMsg 返回非 nil）之后才可读，所以放在这里。
+	s.captureTrailer()
 	s.shutdown(statusInfo)
+}
+
+// captureHeader 抓响应 header；取不到就留空，不影响会话本身。
+func (s *streamSession) captureHeader() {
+	header, err := s.stream.Header()
+	if err != nil {
+		return
+	}
+	entries := metadataEntries(header)
+	s.mu.Lock()
+	s.header = entries
+	s.mu.Unlock()
+}
+
+// captureTrailer 抓响应 trailer；流被取消时可能拿不到，同样留空。
+func (s *streamSession) captureTrailer() {
+	trailer := s.stream.Trailer()
+	entries := metadataEntries(trailer)
+	s.mu.Lock()
+	s.trailer = entries
+	s.mu.Unlock()
 }
 
 func (s *streamSession) shutdown(statusInfo StatusInfo) {
