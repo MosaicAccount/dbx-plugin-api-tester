@@ -23,6 +23,13 @@ export function createStreamState() {
     dropped: 0,
     /** 界面时间线因上限裁掉的条数（送到了但没留住）。 */
     omitted: 0,
+    /**
+     * 用户刚清空过时间线，且之后还没有新内容。
+     *
+     * 只用来把空态文案换成「消息已清空」：一旦有消息或状态行进来就复位，
+     * 提示不会跟着列表一直挂着。
+     */
+    cleared: false,
     busy: null, // send | finish | close
     receiving: false,
     startedAt: 0,
@@ -55,6 +62,17 @@ export function appendTimeline(timeline, entries, limit = STREAM_TIMELINE_LIMIT)
   const next = [...timeline, ...entries];
   const omitted = Math.max(0, next.length - limit);
   return { timeline: omitted ? next.slice(omitted) : next, omitted };
+}
+
+/**
+ * 清空界面时间线，保留会话本身。
+ *
+ * 只清"已经显示出来的这一份"：会话、序号水位、丢弃计数都不动，之后到达的消息继续追加。
+ * cleared 是一个一次性标记，只负责把空列表的文案换成「消息已清空」；任何新内容进来
+ * 都会把它复位（见 store 里的追加路径），提示不会一直挂在列表顶部。
+ */
+export function clearTimeline(state) {
+  return { ...state, timeline: [], omitted: 0, cleared: true };
 }
 
 /** 相对会话开始时刻的毫秒数；界面统一显示这个，不用自己算。 */

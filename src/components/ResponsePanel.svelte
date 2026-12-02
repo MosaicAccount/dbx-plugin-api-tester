@@ -16,7 +16,14 @@
     responseFileSizeBytes,
     statusTone,
   } from "../lib/model.js";
-  import { cancelCurrentRequest, cancelDownload, copyResponse, downloadResponse, setResponseTab } from "../lib/store.js";
+  import {
+    cancelCurrentRequest,
+    cancelDownload,
+    clearStreamTimeline,
+    copyResponse,
+    downloadResponse,
+    setResponseTab,
+  } from "../lib/store.js";
   import StreamTimeline from "./StreamTimeline.svelte";
 
   let {
@@ -406,7 +413,7 @@
     {/if}
 
     {#if showTimeline && activeTab === "body"}
-      <StreamTimeline {t} {stream} />
+      <StreamTimeline {t} {stream} onclear={clearStreamTimeline} />
     {:else if !response && !showTimeline}
       <!-- 只有"既没有响应、也没有会话"才是真空态。流式会话在非消息页时
            要继续往下走，否则「响应头 / 响应元数据」永远显示"还没有响应"。 -->

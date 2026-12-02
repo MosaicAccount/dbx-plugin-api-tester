@@ -9,11 +9,13 @@
   import { formatBytes } from "../lib/model.js";
   import { sseEndText, wsEndText } from "../lib/stream.js";
 
-  let { t, stream = null } = $props();
+  let { t, stream = null, onclear = null } = $props();
 
   const isSse = $derived(stream?.kind === "sse");
   const isWs = $derived(stream?.kind === "ws");
   const timeline = $derived(Array.isArray(stream?.timeline) ? stream.timeline : []);
+  /** 清空过且之后还没有新内容：空列表用「消息已清空」解释，而不是"还没开始"。 */
+  const clearedEmpty = $derived(Boolean(stream?.cleared) && timeline.length === 0);
   const tone = $derived(stream?.state === "error" ? "err" : stream?.state === "ended" ? "done" : "live");
 
   const stateLabel = $derived.by(() => {
@@ -127,6 +129,31 @@
         {isSse ? t("sseDroppedNote", { count: stream.dropped }) : t("streamDropped", { count: stream.dropped })}
       </span>
     {/if}
+    {#if onclear}
+      <!--
+        清空放在状态栏最右：长连接里消息越堆越多，最新的一条会被顶到看不见的地方，
+        而"清空"正是把视线拉回底部的动作。会话本身不断开，之后的消息照常追加。
+      -->
+      <button
+        class="timeline-clear"
+        type="button"
+        aria-label={t("streamClear")}
+        title={t("streamClearHint")}
+        disabled={timeline.length === 0}
+        onclick={() => onclear()}
+      >
+        <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+          <path
+            d="M2.6 4.1h8.8M5.6 4.1V2.9c0-.3.2-.5.5-.5h1.8c.3 0 .5.2.5.5v1.2M4 4.1l.5 7c0 .3.3.5.6.5h3.8c.3 0 .6-.2.6-.5l.5-7"
+            stroke="currentColor"
+            stroke-width="1.3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>{t("streamClear")}</span>
+      </button>
+    {/if}
   </div>
 
   {#if stream?.omitted > 0}
@@ -136,7 +163,10 @@
 
   {#if timeline.length === 0}
     <p class="timeline-empty">
-      {#if isWs}
+      {#if clearedEmpty}
+        <!-- 刚清空、还没新消息：解释"为什么是空的"，而不是让人以为会话没连上。 -->
+        {t("streamCleared")}
+      {:else if isWs}
         {stream?.state === "open" ? t("wsWaitingPush") : t("wsNotConnected")}
       {:else}
         {isSse ? t("sseWaitingEvents") : stream?.kind === "server" ? t("streamWaitingPush") : t("streamNoMessages")}
@@ -324,6 +354,53 @@
 
   .timeline-wait {
     font-variant-numeric: tabular-nums;
+  }
+
+  /*
+   * 清空按钮：状态栏里唯一的可点元素，所以给它一个明确的边框，
+   * 但保持和状态文字同一档字号——它是个工具，不该抢走"现在是什么状态"的注意力。
+   */
+  .timeline-clear {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--fg) 4%, transparent);
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      color 0.12s ease,
+      border-color 0.12s ease,
+      background-color 0.12s ease;
+  }
+
+  .timeline-clear:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--fg) 24%, transparent);
+    background: color-mix(in srgb, var(--fg) 7%, transparent);
+    color: var(--fg);
+  }
+
+  .timeline-clear:focus-visible {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent);
+  }
+
+  .timeline-clear:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .timeline-clear svg {
+    flex: none;
   }
 
   .timeline-omitted {
@@ -541,6 +618,17 @@
     /* 窄屏优先保住状态与计数：分隔符可以省略。 */
     .timeline-sep {
       display: none;
+    }
+
+    /* 清空按钮收成纯图标：状态栏一行放不下「已连接 · 收到 12 条 · 清空消息」。 */
+    .timeline-clear span {
+      display: none;
+    }
+
+    .timeline-clear {
+      width: 22px;
+      padding: 0;
+      justify-content: center;
     }
   }
 </style>

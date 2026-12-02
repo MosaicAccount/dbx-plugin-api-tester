@@ -1,7 +1,7 @@
 import { writable, get } from "svelte/store";
 import * as host from "./host.js";
 import { translator } from "./i18n.js";
-import { appendTimeline, createStreamState, relativeAt, sseEndText, wsEndText } from "./stream.js";
+import { appendTimeline, clearTimeline, createStreamState, relativeAt, sseEndText, wsEndText } from "./stream.js";
 import {
   activeEnvironment,
   activeVariables,
@@ -2894,7 +2894,13 @@ function pushTimeline(entries) {
     const next = appendTimeline(s.stream.timeline, entries);
     return {
       ...s,
-      stream: { ...s.stream, timeline: next.timeline, omitted: s.stream.omitted + next.omitted },
+      stream: {
+        ...s.stream,
+        timeline: next.timeline,
+        omitted: s.stream.omitted + next.omitted,
+        // 有新内容就不再是"刚清空的空列表"，空态提示让位。
+        cleared: false,
+      },
     };
   });
 }
@@ -2955,9 +2961,14 @@ export function resetStreamSession(note = "", keepTimeline = true) {
   });
 }
 
-/** 清空时间线，保留会话状态。 */
+/**
+ * 清空时间线，保留会话状态。
+ *
+ * 会话还在跑时清空，之后到达的消息会继续追加；空列表的文案换成「消息已清空」，
+ * 有新内容进来后这个提示会自动让位（见 pushTimeline / applyStreamBatch / applyWsBatch）。
+ */
 export function clearStreamTimeline() {
-  update((s) => ({ ...s, stream: { ...s.stream, timeline: [] } }));
+  update((s) => (s.stream.timeline.length ? { ...s, stream: clearTimeline(s.stream) } : s));
 }
 
 export function patchGrpcStreamOption(patch) {
@@ -3373,6 +3384,8 @@ function applyStreamBatch(batch) {
         inSeq: Number(batch.inSeq) || s.stream.inSeq,
         dropped: Number(batch.dropped) || 0,
         omitted: s.stream.omitted + next.omitted,
+        // 事件或结束行进来后，空态提示让位；空批次保持原样。
+        ...(entries.length || ended ? { cleared: false } : {}),
         ...(ended
           ? { id: "", state: "ended", reason, limitMs, error: reason === "read_error" ? message : null }
           : {}),
@@ -3557,6 +3570,8 @@ function applyWsBatch(batch) {
         outSeq: Number(batch.outSeq) || s.stream.outSeq,
         dropped: Number(batch.dropped) || 0,
         omitted: s.stream.omitted + next.omitted,
+        // 消息或结束行进来后，空态提示让位；空批次保持原样。
+        ...(entries.length || ended ? { cleared: false } : {}),
         ...(ended
           ? { id: "", state: "ended", reason, close, limitMs, error: reason === "read_error" ? message : null }
           : {}),

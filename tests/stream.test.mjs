@@ -8,9 +8,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { applySnapshot, protocolLabel, protocolTone, toSnapshot } from "../src/lib/model.js";
+import { translate } from "../src/lib/i18n.js";
 import {
   STREAM_TIMELINE_LIMIT,
   appendTimeline,
+  clearTimeline,
   createStreamState,
   relativeAt,
   sseEndKey,
@@ -23,6 +25,7 @@ test("createStreamState 提供两条协议共用的字段", () => {
   assert.deepEqual(state.timeline, []);
   assert.equal(state.dropped, 0);
   assert.equal(state.omitted, 0);
+  assert.equal(state.cleared, false);
   assert.equal(state.reason, "");
   assert.equal(state.limitMs, 0);
 });
@@ -48,6 +51,39 @@ test("appendTimeline 空批次不产生新数组", () => {
   const original = [{ type: "event", seq: 1 }];
   const result = appendTimeline(original, []);
   assert.equal(result.timeline, original);
+});
+
+test("clearTimeline 只清列表与省略计数，保留会话与序号水位", () => {
+  const state = {
+    ...createStreamState(),
+    id: "s1",
+    state: "open",
+    inSeq: 7,
+    outSeq: 3,
+    dropped: 2,
+    omitted: 9,
+    timeline: [{ type: "in", seq: 7 }],
+  };
+  const next = clearTimeline(state);
+  assert.deepEqual(next.timeline, []);
+  assert.equal(next.omitted, 0);
+  // 一次性标记：空列表先解释成「消息已清空」，新内容进来后由 store 复位。
+  assert.equal(next.cleared, true);
+  assert.equal(next.id, "s1");
+  assert.equal(next.state, "open");
+  assert.equal(next.inSeq, 7);
+  assert.equal(next.outSeq, 3);
+  assert.equal(next.dropped, 2);
+  // 纯函数不改原对象。
+  assert.equal(state.timeline.length, 1);
+  assert.equal(state.cleared, false);
+});
+
+test("清空消息的文案在 en 与 zh 里都已补齐", () => {
+  for (const key of ["streamClear", "streamClearHint", "streamCleared"]) {
+    assert.notEqual(translate("en", key), key, `en 缺少 ${key}`);
+    assert.notEqual(translate("zh", key), key, `zh 缺少 ${key}`);
+  }
 });
 
 test("relativeAt 把时间差收敛到非负数", () => {
