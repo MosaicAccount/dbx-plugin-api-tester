@@ -14,6 +14,7 @@ import {
   fitHistoryPayload,
   normalizeSubprotocols,
   protocolLabel,
+  protocolTabLabel,
   protocolTone,
   requestMethod,
   resolveWsTemplates,
@@ -83,6 +84,13 @@ test("协议徽标与颜色新增 WS，且不影响旧值", () => {
   assert.equal(protocolLabel("grpc"), "GRPC");
   // 旧的 sse 值按 HTTP 显示，与迁移规则一致。
   assert.equal(protocolLabel("sse"), "HTTP");
+});
+
+test("顶部标签页把 WS 写全称，列表徽标保持短标签", () => {
+  assert.equal(protocolTabLabel("ws"), "WebSocket");
+  assert.equal(protocolTabLabel("grpc"), "GRPC");
+  assert.equal(protocolTabLabel("http"), "HTTP");
+  assert.equal(protocolLabel("ws"), "WS");
 });
 
 test("WS 侧栏不显示请求方式，摘要用 host + path", () => {

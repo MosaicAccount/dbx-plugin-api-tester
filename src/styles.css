@@ -9,6 +9,8 @@
   --primary-fg: var(--color-primary-foreground, #ffffff);
   --danger: var(--color-destructive, #dc2626);
   --success: #15803d;
+  /* 成功按钮的实心底色：夜间比 --success（文本色）压深一档，避免亮绿刺眼。 */
+  --success-solid: #15803d;
   --warning: #b45309;
   --radius: var(--radius-md, 10px);
   --font-sans: var(--font-sans, Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif);
@@ -54,6 +56,7 @@
 :root[data-dbx-theme="dark"] {
   color-scheme: dark;
   --success: #4ade80;
+  --success-solid: #16a34a;
   --warning: #fbbf24;
   --syntax-key: #93c5fd;
   --syntax-string: #86efac;
@@ -95,6 +98,7 @@
     --border: rgba(244, 244, 245, 0.14);
     --primary: #3b82f6;
     --success: #4ade80;
+    --success-solid: #16a34a;
     --warning: #fbbf24;
     --syntax-key: #93c5fd;
     --syntax-string: #86efac;
@@ -1008,9 +1012,27 @@ textarea {
   font-size: 12px;
 }
 
+/*
+ * 按钮内的小图标：统一尺寸、不参与 flex 拉伸。
+ * 小按钮再缩 1px，避免 14px 的图标压过 12px 的文字。
+ */
+.btn > .icon {
+  flex: none;
+  opacity: 0.9;
+}
+
+.btn-sm > .icon {
+  width: 13px;
+  height: 13px;
+}
+
 .btn-primary {
   background: var(--primary);
-  color: var(--primary-fg);
+  /*
+   * 主操作按钮固定白字：夜间主题下 --primary-fg 可能取到与主色相近的深色，
+   * 发送 / 连接这类按钮的文字会看不见。
+   */
+  color: #fff;
 }
 
 .btn-primary:hover {
@@ -1035,6 +1057,23 @@ textarea {
 .btn-danger {
   background: var(--danger);
   color: #fff;
+}
+
+/*
+ * 没有这条时，.btn:hover 会把危险按钮的底色改成浅灰，白字几乎看不见
+ * （危险按钮的类名只有一层，优先级低于 .btn:hover）。
+ */
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--danger) 86%, black);
+}
+
+.btn-success {
+  background: var(--success-solid);
+  color: #fff;
+}
+
+.btn-success:hover {
+  background: color-mix(in srgb, var(--success-solid) 86%, black);
 }
 
 .icon-btn,

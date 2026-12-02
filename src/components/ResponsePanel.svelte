@@ -24,6 +24,7 @@
     downloadResponse,
     setResponseTab,
   } from "../lib/store.js";
+  import Icon from "./Icon.svelte";
   import StreamTimeline from "./StreamTimeline.svelte";
 
   let {
@@ -131,7 +132,7 @@
     const data = response?.data;
     if (response?.protocol !== "grpc" || !data) return [];
     const status = data.status || { name: data.ok ? "OK" : "ERROR", code: data.ok ? 0 : -1 };
-    // 主动终止时状态码一定是 Canceled，用中性的「已终止」比红色的 Canceled 更准确。
+    // 主动取消时状态码一定是 Canceled，用中性的「已取消」比红色的 Canceled 更准确。
     const badges = [
       data.canceled ? { text: t("canceledBadge"), tone: "warn" } : { text: status.name || "OK", tone: data.ok ? "ok" : "err" },
     ];
@@ -395,6 +396,7 @@
             disabled={download.canceling}
             onclick={() => void cancelDownload()}
           >
+            <Icon name="cancel" />
             {download.canceling ? t("stopping") : t("stopDownload")}
           </button>
         </div>
@@ -426,13 +428,14 @@
         <span class="spinner"></span>
         <span>{canceling ? t("stopping") : t("loading")}</span>
         <span class="grow"></span>
-        <!-- 响应迟迟不回来时，用户不必回到顶部找终止按钮。 -->
+        <!-- 响应迟迟不回来时，用户不必回到顶部找取消按钮。 -->
         <button
           class="btn btn-secondary btn-sm"
           type="button"
           disabled={canceling}
           onclick={() => void cancelCurrentRequest()}
         >
+          <Icon name="cancel" />
           {canceling ? t("stopping") : t("stop")}
         </button>
       </div>
@@ -669,7 +672,7 @@
   {:else}
     {@const status = data.status || { name: data.ok ? "OK" : "ERROR", code: data.ok ? 0 : -1 }}
     {#if data.canceled}
-      <!-- 被终止的调用仍然保留已经收到的消息，下面继续渲染。 -->
+      <!-- 被取消的调用仍然保留已经收到的消息，下面继续渲染。 -->
       <p class="response-note">{t("hintCanceled")}</p>
     {:else if !data.ok && status.message}
       <div class="response-error">

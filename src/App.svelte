@@ -65,6 +65,7 @@
     normalizeMethod,
     normalizeFolder,
     protocolLabel,
+    protocolTabLabel,
     protocolTone,
     resolveGrpcTemplates,
     resolveHttpTemplates,
@@ -86,6 +87,7 @@
   import ImportDialog from "./components/ImportDialog.svelte";
   import ExportDialog from "./components/ExportDialog.svelte";
   import SelectMenu from "./components/SelectMenu.svelte";
+  import Icon from "./components/Icon.svelte";
   import Modal from "./components/Modal.svelte";
 
   const t = $derived($tStore);
@@ -291,6 +293,7 @@
       inputLabel: t("newFolderLabel"),
       placeholder: t("folderNamePlaceholder"),
       confirmLabel: t("create"),
+      confirmIcon: "plus",
       validate: (value) => (value.name ? "" : t("needFolderName")),
       parent: normalizeFolder(parent),
     };
@@ -310,6 +313,7 @@
       inputValue: $appState.http.method,
       placeholder: t("customMethodPlaceholder"),
       confirmLabel: t("apply"),
+      confirmIcon: "check",
       validate: (value) => {
         const issue = methodTokenIssue(value.name);
         if (issue === "empty") return t("needHttpMethod");
@@ -375,6 +379,7 @@
       folderValue: s.activeFolder || "",
       folders: listFolders(),
       confirmLabel: t("save"),
+      confirmIcon: "save",
       validate: (value, context) => {
         if (!value.name) return t("needName");
         if (context.creatingFolder && !value.folder) return t("needFolderName");
@@ -391,6 +396,7 @@
       title: t("deleteTitle"),
       message: t("deleteMessage", { name: entry?.name || t("untitled") }),
       confirmLabel: t("delete"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -403,6 +409,7 @@
       title: t("deleteFolderTitle"),
       message: t("deleteFolderMessage", { name: path, requests: stats.requests, folders: stats.folders }),
       confirmLabel: t("delete"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -420,6 +427,7 @@
       title: t("protoRemoveTitle"),
       message: t("protoRemoveMessage", { name, files: dependents.join(t("listSeparator")) }),
       confirmLabel: t("delete"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -431,6 +439,7 @@
       title: t("clearHistoryTitle"),
       message: t("clearHistoryMessage"),
       confirmLabel: t("clear"),
+      confirmIcon: "trash",
       danger: true,
     };
   }
@@ -903,7 +912,7 @@
               aria-selected={$appState.protocol === protocol}
               onclick={() => setProtocol(protocol)}
             >
-              {protocolLabel(protocol)}
+              {protocolTabLabel(protocol)}
             </button>
           {/each}
         </div>
@@ -932,14 +941,20 @@
             class="btn btn-ghost btn-sm"
             type="button"
             title={t("saveAsHint", { shortcut: SAVE_AS_SHORTCUT })}
-            onclick={() => save(true)}>{t("saveAs")}</button
+            onclick={() => save(true)}
           >
+            <Icon name="copy" />
+            {t("saveAs")}
+          </button>
           <button
             class="btn btn-secondary btn-sm"
             type="button"
             title={t("saveHint", { shortcut: SAVE_SHORTCUT })}
-            onclick={() => save(false)}>{t("save")}</button
+            onclick={() => save(false)}
           >
+            <Icon name="save" />
+            {t("save")}
+          </button>
         </div>
       </header>
 
@@ -1110,6 +1125,7 @@
     folderValue={dialog.folderValue || ""}
     folders={dialog.folders || []}
     confirmLabel={dialog.confirmLabel || ""}
+    confirmIcon={dialog.confirmIcon || "check"}
     danger={Boolean(dialog.danger)}
     validate={dialog.validate || null}
     onresolve={onDialogResolve}

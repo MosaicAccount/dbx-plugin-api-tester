@@ -9,6 +9,7 @@
    * 即可任意组合，目录行是三次态，勾目录等于勾它下面所有接口（含子目录）。
    */
   import { untrack } from "svelte";
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
   import {
     collectionNoticeKey,
@@ -464,8 +465,12 @@
 
     <div class="modal-actions">
       <span class="grow"></span>
-      <button class="btn btn-ghost" type="button" onclick={close}>{t("close")}</button>
+      <button class="btn btn-ghost" type="button" onclick={close}>
+        <Icon name="cancel" />
+        {t("close")}
+      </button>
       <button class="btn btn-primary" type="button" disabled={!count || busy} onclick={submit}>
+        <Icon name="export" />
         {t("exportCollection")} · {count}
       </button>
     </div>

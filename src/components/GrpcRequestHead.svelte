@@ -9,6 +9,7 @@
    * 有文件时文件变成胶囊标签，导入入口收成标签行末尾的虚线小按钮，不再单独占一行。
    */
   import * as host from "../lib/host.js";
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
   import TemplateInput from "./TemplateInput.svelte";
   import {
@@ -57,7 +58,7 @@
 
   const fileMode = $derived(grpc.schemaMode === "file");
   /**
-   * 客户端流与双向流可以逐条发送：顶部按钮变成「连接 / 终止」，
+   * 客户端流与双向流可以逐条发送：顶部按钮变成「连接 / 取消」，
    * 一元与服务端流保持原来的「调用」。
    */
   const methodInfo = $derived(grpc.methods.find((item) => item.name === grpc.method) || null);
@@ -324,7 +325,7 @@
       <span>{t("tls")}</span>
     </label>
     {#if discovering}
-      <!-- 反射/解析同样可能长时间没有响应，发现中也允许终止。 -->
+      <!-- 反射/解析同样可能长时间没有响应，发现中也允许取消。 -->
       <button
         class="btn btn-danger"
         type="button"
@@ -332,6 +333,7 @@
         disabled={canceling}
         onclick={() => void cancelCurrentRequest()}
       >
+        <Icon name="cancel" />
         {canceling ? t("stopping") : t("stop")}
       </button>
     {:else}
@@ -341,6 +343,7 @@
         disabled={sending || (fileMode && !protoFiles.length)}
         onclick={() => void discoverGrpc()}
       >
+        <Icon name={fileMode ? "file" : "discover"} />
         {fileMode ? t("parseProto") : t("discover")}
       </button>
     {/if}
@@ -349,22 +352,24 @@
         <!-- 连接状态只在右侧响应区头部显示一处，这里只留操作按钮，避免同一个"已连接"出现好几次。 -->
         {#if interactive}
           <button
-            class="btn btn-secondary"
+            class="btn btn-success"
             type="button"
             title={t("finishSendingHint")}
             disabled={!canFinish}
             onclick={() => void finishGrpcStream()}
           >
+            <Icon name="check" />
             {stream?.state === "halfClosed" ? t("finishedSending") : t("finishSending")}
           </button>
         {/if}
         <button
-          class="btn btn-ghost btn-sm stream-stop"
+          class="btn btn-danger"
           type="button"
           title={t("stopStreamHint")}
           disabled={stream?.busy === "close"}
           onclick={() => void closeGrpcStream()}
         >
+          <Icon name="cancel" />
           {t("stopStream")}
         </button>
       {:else}
@@ -374,6 +379,7 @@
           disabled={sending || discovering || stream?.busy === "close"}
           onclick={() => void connectGrpc()}
         >
+          <Icon name={serverOnly ? "send" : "connect"} />
           {serverOnly ? t("send") : t("connect")}
         </button>
       {/if}
@@ -385,10 +391,12 @@
         disabled={canceling}
         onclick={() => void cancelCurrentRequest()}
       >
+        <Icon name="cancel" />
         {canceling ? t("stopping") : t("stop")}
       </button>
     {:else}
       <button class="btn btn-primary" type="button" disabled={discovering} onclick={() => void invokeGrpc()}>
+        <Icon name="send" />
         {t("send")}
       </button>
     {/if}
@@ -442,7 +450,7 @@
           disabled={sending || discovering}
           onclick={() => void onImportProto()}
         >
-          <span class="plus" aria-hidden="true">+</span>{t("importProto")}
+          <Icon name="plus" size={11} />{t("importProto")}
         </button>
         <span class="proto-total">{t("protoFileCount", { count: protoFiles.length, size: formatBytes(protoBytes) })}</span>
       </div>
@@ -528,22 +536,9 @@
 </div>
 
 <style>
-  .stream-stop {
-    color: var(--muted);
-  }
-
-  .stream-stop:hover:not(:disabled) {
-    color: var(--danger, #c0442f);
-  }
-
   .grpc-head.is-dragging {
     outline: 2px dashed var(--primary);
     outline-offset: -4px;
     border-radius: 8px;
-  }
-
-  .plus {
-    font-size: 14px;
-    line-height: 1;
   }
 </style>

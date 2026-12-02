@@ -9,6 +9,7 @@
    * `stream.kind = "ws"` 再调 RPC，所以点下连接的瞬间时间线就已经在，
    * 这里再放一个徽标会和它重复。空闲态没有会话，由「连接」按钮本身表达。
    */
+  import Icon from "./Icon.svelte";
   import TemplateInput from "./TemplateInput.svelte";
   import { isComposingEnter } from "../lib/model.js";
   import { cancelCurrentRequest, closeWs, connectWs, patchWs, state as appState } from "../lib/store.js";
@@ -40,14 +41,19 @@
   />
   {#if connecting}
     <button class="btn btn-danger" type="button" title={t("stop")} onclick={() => void cancelCurrentRequest()}>
+      <Icon name="cancel" />
       {t("stop")}
     </button>
   {:else if open || closing}
     <!-- 关连接要等对端 echo（后端最多等 3 秒），期间按钮保持禁用避免重复提交。 -->
     <button class="btn btn-danger" type="button" title={t("wsDisconnect")} disabled={closing} onclick={() => void closeWs()}>
+      <Icon name="disconnect" />
       {closing ? t("wsClosing") : t("wsDisconnect")}
     </button>
   {:else}
-    <button class="btn btn-primary" type="button" onclick={() => void connectWs()}>{t("wsConnect")}</button>
+    <button class="btn btn-primary" type="button" onclick={() => void connectWs()}>
+      <Icon name="connect" />
+      {t("wsConnect")}
+    </button>
   {/if}
 </div>

@@ -6,6 +6,7 @@
    * 目标目录、同名冲突策略，以及在写入前把警告和跳过项逐条说清楚。
    */
   import { untrack } from "svelte";
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
   import { COLLECTION_FORMAT_KEYS, collectionNoticeKey } from "../lib/model.js";
 
@@ -158,8 +159,12 @@
 
     <div class="modal-actions">
       <span class="grow"></span>
-      <button class="btn btn-ghost" type="button" onclick={close}>{t("importCancel")}</button>
+      <button class="btn btn-ghost" type="button" onclick={close}>
+        <Icon name="cancel" />
+        {t("importCancel")}
+      </button>
       <button class="btn btn-primary" type="button" disabled={busy} onclick={confirm}>
+        <Icon name="import" />
         {t("importConfirm", { count: requests.length })}
       </button>
     </div>

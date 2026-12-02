@@ -1794,6 +1794,15 @@ export function protocolLabel(protocol) {
 }
 
 /**
+ * 顶部协议标签页文案：空间充足，WebSocket 写全称。
+ * 侧栏 / 历史列表仍用 protocolLabel 的短标签，两者互不影响。
+ */
+export function protocolTabLabel(protocol) {
+  if (protocol === "ws") return "WebSocket";
+  return protocolLabel(protocol);
+}
+
+/**
  * 请求方式标签色名。
  *
  * HTTP 按动词区分（get/post/put/patch/delete/head/options），未知动词退回 other。

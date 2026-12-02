@@ -5,6 +5,7 @@
    * 三个 tab：消息 / 握手头 / 选项。URL 与连接按钮在 WsRequestHead 里占满整行，
    * 这里只负责"连上之后发什么"和"握手时带什么"。
    */
+  import Icon from "./Icon.svelte";
   import SelectMenu from "./SelectMenu.svelte";
   import KVEditor from "./KVEditor.svelte";
   import CodeEditor from "./CodeEditor.svelte";
@@ -106,9 +107,13 @@
         </span>
         <span class="grow"></span>
         {#if editorMode === "json"}
-          <button class="btn btn-ghost btn-sm" type="button" onclick={formatMessage}>{t("format")}</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick={formatMessage}>
+            <Icon name="format" />
+            {t("format")}
+          </button>
         {/if}
         <button class="btn btn-primary btn-sm" type="button" disabled={!canSend} title={t("wsSendHint")} onclick={() => void sendWsMessage()}>
+          <Icon name="send" />
           {t("wsSend")}
         </button>
       </div>
@@ -128,6 +133,7 @@
       <KVEditor t={t} scope="ws" listName="headers" rows={ws.headers} namePlaceholder={t("key")} valuePlaceholder={t("value")} />
       <div class="panel-row">
         <button class="btn btn-ghost btn-sm" type="button" onclick={() => patchWs({ headers: [...ws.headers, blankKV()] })}>
+          <Icon name="plus" />
           {t("addHeader")}
         </button>
       </div>

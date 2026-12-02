@@ -2175,7 +2175,7 @@ export async function buildCollectionExport(options = {}) {
  * 开始一次请求。
  *
  * mode 决定加载态走 sending 还是 discovering；两者互斥，保证同一时间只有一个
- * 可终止的请求，终止按钮不会定位到错的 requestId。
+ * 可终止的请求，取消按钮不会定位到错的 requestId。
  */
 function beginRun(protocol, mode) {
   runSeq += 1;
@@ -2226,7 +2226,7 @@ export async function cancelCurrentRequest() {
   cancelTimer = setTimeout(() => {
     if (!isCurrentRun(run)) return;
     // 兜底：终止 RPC 或原请求迟迟不返回时也要退出加载态，
-    // 否则"点了终止还是卡住"。迟到结果会因为 activeRun 已清空而被丢弃。
+    // 否则"点了取消还是卡住"。迟到结果会因为 activeRun 已清空而被丢弃。
     activeRun = null;
     runSeq += 1;
     update((st) => ({
