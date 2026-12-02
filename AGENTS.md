@@ -38,7 +38,8 @@ backend/
   internal/httptool/   HTTP 请求执行与流式响应（事件流由 http/send 识别）
   internal/grpctool/   gRPC 反射、proto 文件编译、动态编解码与调用
   internal/ssetool/    SSE 事件解析、会话、结束原因与队列
-  internal/streamq/    有界消息队列（会话读协程写，wait 读）
+  internal/wstool/     WebSocket 握手、会话、心跳、关闭码与背压（独立协议，不并入 HTTP）
+  internal/streamq/    有界消息队列（会话读协程写，wait 读；支持丢最旧 / 暂停两种溢出策略）
   internal/collection/ OpenAPI / Swagger / Postman 解析与生成（自研；3.0/3.1 共用映射）
   internal/rpc/        JSON-RPC 分发、方法名登记、参数解码
   sdk/                 官方 Go SDK 固定副本，非升级任务不要改

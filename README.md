@@ -1,6 +1,6 @@
 # API Tester（API 调试台）— DBX 插件
 
-在 DBX 工作台里调试 HTTP 接口、调用 gRPC 服务的插件。所有真实网络请求由插件内置的 Go sidecar 发起，沙箱 UI 只通过 `window.dbxPlugin` 与宿主通信。
+在 DBX 工作台里调试 HTTP 接口、调用 gRPC 服务、连接 WebSocket 的插件。所有真实网络请求由插件内置的 Go sidecar 发起，沙箱 UI 只通过 `window.dbxPlugin` 与宿主通信。
 
 ## 能做什么
 
@@ -42,6 +42,18 @@
 - Metadata 编辑、TLS、跳过 TLS 校验、超时；展示响应 Metadata 与 Trailers
 - 调用与「发现服务」过程中都可以点「终止」；超时同样支持全局默认与单请求覆盖
 - 流式会话被终止后，界面保留终止前已经收到的消息
+
+**WebSocket**
+- 独立的 **WS** 标签（与 HTTP / gRPC 平级）：填 `ws://` 或 `wss://` 地址，点「连接」建立会话
+- 自定义握手头（含 `Origin` 覆盖）、子协议候选、握手超时、跳过 TLS 校验
+- 文本消息发送与服务端推送的增量接收：时间线按方向（发出 / 收到）、序号、相对时间、大小排列，
+  JSON 内容自动高亮；出站消息先在本地回显，不等 sidecar 返回
+- 二进制帧只展示「收到 N 字节」（v1 不解析内容，避免大帧撑爆 JSON-RPC 桥）
+- 断开时说清楚原因：关闭码与对端原因、1006 异常断开、心跳超时、空闲/会话时长超限、接收溢出（1013）、
+  单条消息超过 1 MB（1009）
+- 握手被拒时展示 HTTP 状态、响应头与最多 4 KB 响应正文，错误分类可区分鉴权、协议、TLS、DNS、超时
+- 与 HTTP / gRPC 共享保存、另存为、历史、草稿、变量、双语与主题；`Cmd/Ctrl+Enter` 未连接时先连接、
+  已连接时发送
 
 **工作台**
 - 接口信息（方法 / URL / 目标 / 描述来源）占满整行，下面的请求体、元数据与响应体左右分栏；
@@ -128,6 +140,17 @@
 > 会让整批编译失败：缺失的文件会在标签行下方点名（连同依赖它的文件一起列出），相关标签变成
 > 虚线警示色，服务列表清空；把缺的文件补回来即可恢复。
 
+### WebSocket
+
+1. 切到 **WS** 标签，填 `ws://` 或 `wss://` 地址
+2. 「请求头」里加握手头（例如 `Authorization`、`Origin`）；「选项」里填子协议（逗号分隔）、握手超时与 TLS
+3. 点 **连接**：状态徽标与响应面板会显示握手状态、协商到的子协议与响应头
+4. 在「消息」里输入文本，点 **发送消息** 或按 `Cmd/Ctrl+Enter`；未连接时这个快捷键会先建立连接
+5. 服务端推送会自增出现在时间线上；点 **断开** 会发关闭帧并等对端回应（最多 3 秒）
+
+> 会话空闲 3 分钟或最长 30 分钟后自动断开；单个消息最大 1 MB，时间线保留 400 条。
+> 二进制帧只显示大小，v1 不提供内容查看与自动重连。
+
 ## 项目结构
 
 ```
@@ -156,6 +179,7 @@ backend/
   internal/httptool/     # HTTP 请求执行与流式响应（事件流由 http/send 自动识别）
   internal/grpctool/     # gRPC 反射、proto 文件编译、动态编解码与调用
   internal/ssetool/      # SSE 事件解析、会话与结束原因
+  internal/wstool/       # WebSocket 握手、会话、心跳、关闭语义与背压
   internal/streamq/      # 会话读协程 → wait 的有界消息队列
   internal/collection/   # OpenAPI / Swagger / Postman 集合解析与生成
   internal/rpc/          # JSON-RPC 分发与方法登记
@@ -205,6 +229,13 @@ npx svelte-check --tsconfig ./jsconfig.json   # 期望 0 errors 0 warnings
 cd backend
 GOWORK=off go test ./...
 GOWORK=off go vet ./...
+```
+
+WebSocket 与事件流的端到端测试（真实 store + 真实 sidecar + 本地服务）：
+
+```bash
+node examples/ws-e2e/run.mjs
+node examples/sse-e2e/run.mjs
 ```
 
 `go.mod` 已用 `replace ... => ./sdk` 指向仓库内 SDK，所以 `GOWORK=off` 即可，
