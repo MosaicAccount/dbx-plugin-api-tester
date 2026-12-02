@@ -162,8 +162,10 @@
     locale.set(detectLocale());
 
     void initialize().then(() => {
-      refreshTranslator();
+      // 先落语言再刷新翻译器：`initialize()` 期间宿主可能已经换过语言，
+      // 顺序反过来会让状态层拿着旧语言的 t，清空提示之类的 store 文案就停在上一档。
       locale.set(detectLocale());
+      refreshTranslator();
     });
 
     const onEnv = (event) => {
